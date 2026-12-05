@@ -62,8 +62,14 @@ func IsArchiveFile(name string) (Kind, bool) {
 // Discover resolves user-supplied paths (archive files, directories of archives, or extracted directories)
 // into an ordered slice of Sources.
 func Discover(paths []string) ([]Source, error) {
+	sources, _, err := DiscoverWithWarnings(paths)
+	return sources, err
+}
+
+// DiscoverWithWarnings resolves user-supplied paths and also returns any non-fatal discovery warnings.
+func DiscoverWithWarnings(paths []string) ([]Source, []string, error) {
 	if len(paths) == 0 {
-		return nil, fmt.Errorf("no input paths provided")
+		return nil, nil, fmt.Errorf("no input paths provided")
 	}
 
 	type candidate struct {
@@ -73,6 +79,7 @@ func Discover(paths []string) ([]Source, error) {
 
 	seen := make(map[string]bool)
 	var candidates []candidate
+	var warnings []string
 
 	addCandidate := func(p string, k Kind) error {
 		abs, err := filepath.Abs(p)
@@ -90,16 +97,16 @@ func Discover(paths []string) ([]Source, error) {
 	for _, raw := range paths {
 		info, err := os.Stat(raw)
 		if err != nil {
-			return nil, fmt.Errorf("stat %q: %w", raw, err)
+			return nil, nil, fmt.Errorf("stat %q: %w", raw, err)
 		}
 
 		if !info.IsDir() {
 			k, ok := IsArchiveFile(raw)
 			if !ok {
-				return nil, fmt.Errorf("unsupported archive file %q (expected .zip, .tgz, or .tar.gz)", raw)
+				return nil, nil, fmt.Errorf("unsupported archive file %q (expected .zip, .tgz, or .tar.gz)", raw)
 			}
 			if err := addCandidate(raw, k); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			continue
 		}
@@ -107,7 +114,7 @@ func Discover(paths []string) ([]Source, error) {
 		// Directory: check if it contains archive files directly (e.g. a downloads folder with takeout parts).
 		dirEntries, err := os.ReadDir(raw)
 		if err != nil {
-			return nil, fmt.Errorf("read directory %q: %w", raw, err)
+			return nil, nil, fmt.Errorf("read directory %q: %w", raw, err)
 		}
 
 		var archiveFiles []candidate
@@ -139,12 +146,15 @@ func Discover(paths []string) ([]Source, error) {
 			})
 			for _, af := range archiveFiles {
 				if err := addCandidate(af.path, af.kind); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		} else {
+			if len(archiveFiles) > 0 && hasNonArchiveTakeoutContent {
+				warnings = append(warnings, fmt.Sprintf("directory %q contains both extracted Takeout folders and %d archive file(s); scanning extracted folders only (pass archive files explicitly to scan them instead)", raw, len(archiveFiles)))
+			}
 			if err := addCandidate(raw, KindDir); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
@@ -169,10 +179,10 @@ func Discover(paths []string) ([]Source, error) {
 			for _, opened := range sources {
 				_ = opened.Close()
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		sources = append(sources, src)
 	}
 
-	return sources, nil
+	return sources, warnings, nil
 }
