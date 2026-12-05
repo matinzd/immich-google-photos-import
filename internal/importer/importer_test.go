@@ -236,8 +236,8 @@ func TestEndToEndMultiPartZipAndTgzImport(t *testing.T) {
 	})
 
 	writeZipFixture(t, filepath.Join(dir, "takeout-002.zip"), map[string]string{
-		"Takeout/Google Photos/Photos from 2023/mountain.jpg":                          "mountain-orig-bytes",
-		"Takeout/Google Photos/Photos from 2023/mountain-edited.jpg":                   "mountain-edited-bytes",
+		"Takeout/Google Photos/Photos from 2023/mountain.jpg":                            "mountain-orig-bytes",
+		"Takeout/Google Photos/Photos from 2023/mountain-edited.jpg":                     "mountain-edited-bytes",
 		"Takeout/Google Photos/Photos from 2023/mountain.jpg.supplemental-metadata.json": `{"title":"mountain.jpg","description":"Alpine peak","photoTakenTime":{"timestamp":"1690000000"},"geoData":{"latitude":46.5,"longitude":7.9},"favorited":true,"archived":true}`,
 		// Duplicate copy of mountain.jpg in Road Trip album across parts!
 		"Takeout/Google Photos/Road Trip/mountain.jpg": "mountain-orig-bytes",

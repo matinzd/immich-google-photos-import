@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,7 +21,18 @@ import (
 	"github.com/matinzd/immich-google-photos-import/internal/takeout"
 )
 
-const version = "0.1.0"
+// version is set at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
+func resolvedVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -76,7 +88,7 @@ Examples:
   immich-google-photos-import --dry-run takeout-*.zip
 
 Flags:
-`, version)
+`, resolvedVersion())
 		fs.PrintDefaults()
 	}
 
@@ -88,7 +100,7 @@ Flags:
 	}
 
 	if *showVersion {
-		fmt.Printf("immich-google-photos-import %s\n", version)
+		fmt.Printf("immich-google-photos-import %s\n", resolvedVersion())
 		return nil
 	}
 

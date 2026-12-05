@@ -165,19 +165,19 @@ type ScanOptions struct {
 
 // ScanStats summarizes what Pass 1 discovered across all Takeout parts.
 type ScanStats struct {
-	SourceCount        int   `json:"sourceCount"`
-	TotalEntries       int   `json:"totalEntries"`
-	TotalMediaEntries  int   `json:"totalMediaEntries"`
-	UniqueAssets       int   `json:"uniqueAssets"`
-	DuplicateCopies    int   `json:"duplicateCopies"`
-	MatchedSidecars    int   `json:"matchedSidecars"`
-	UnmatchedAssets    int   `json:"unmatchedAssets"`
-	SkippedTrashed     int   `json:"skippedTrashed"`
-	SkippedArchived    int   `json:"skippedArchived"`
-	AlbumCount         int   `json:"albumCount"`
-	LivePhotoPairs     int   `json:"livePhotoPairs"`
-	EditedStacks       int   `json:"editedStacks"`
-	TotalUniqueBytes   int64 `json:"totalUniqueBytes"`
+	SourceCount       int   `json:"sourceCount"`
+	TotalEntries      int   `json:"totalEntries"`
+	TotalMediaEntries int   `json:"totalMediaEntries"`
+	UniqueAssets      int   `json:"uniqueAssets"`
+	DuplicateCopies   int   `json:"duplicateCopies"`
+	MatchedSidecars   int   `json:"matchedSidecars"`
+	UnmatchedAssets   int   `json:"unmatchedAssets"`
+	SkippedTrashed    int   `json:"skippedTrashed"`
+	SkippedArchived   int   `json:"skippedArchived"`
+	AlbumCount        int   `json:"albumCount"`
+	LivePhotoPairs    int   `json:"livePhotoPairs"`
+	EditedStacks      int   `json:"editedStacks"`
+	TotalUniqueBytes  int64 `json:"totalUniqueBytes"`
 }
 
 // ImportPlan is the fully resolved, cross-part plan ready for Pass 2 execution.

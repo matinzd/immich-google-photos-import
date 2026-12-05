@@ -39,11 +39,40 @@ A fast, zero-dependency Go CLI tool for importing **Google Photos Takeout** arch
 
 > **Tip (Immich API Key):** In Immich, go to **Account Settings → API Keys → New API Key** to create the key used with `--api-key` / `IMMICH_API_KEY`.
 
-## Build
+## Installation
 
-Requires Go 1.24+ (zero external dependencies):
+### Option 1: Install Script (macOS & Linux)
+
+Downloads the latest prebuilt binary from [GitHub Releases](https://github.com/matinzd/immich-google-photos-import/releases) and verifies its SHA-256 checksum:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/matinzd/immich-google-photos-import/main/install.sh | sh
+```
+
+You can customize the target directory or version with environment variables:
+
+```bash
+VERSION=v0.1.0 INSTALL_DIR="$HOME/.local/bin" \
+  curl -fsSL https://raw.githubusercontent.com/matinzd/immich-google-photos-import/main/install.sh | sh
+```
+
+### Option 2: `go install` (macOS, Linux & Windows)
+
+Requires Go 1.24+:
+
+```bash
+go install github.com/matinzd/immich-google-photos-import/cmd/immich-google-photos-import@latest
+```
+
+### Option 3: Prebuilt Binaries (GitHub Releases)
+
+Download the archive for your OS and architecture (`darwin`, `linux`, `windows` for `amd64` and `arm64`) from the [Releases](https://github.com/matinzd/immich-google-photos-import/releases) page, extract it, and place the binary on your `PATH`.
+
+### Option 4: Build from Source
+
+```bash
+git clone https://github.com/matinzd/immich-google-photos-import.git
+cd immich-google-photos-import
 go build -o immich-google-photos-import ./cmd/immich-google-photos-import
 ```
 
@@ -55,16 +84,16 @@ export IMMICH_URL="https://photos.example.com"
 export IMMICH_API_KEY="your-immich-api-key"
 
 # 1. Preview what will be imported (offline or with Immich duplicate check)
-./immich-google-photos-import --dry-run ~/Downloads/takeout-*.zip
+immich-google-photos-import --dry-run ~/Downloads/takeout-*.zip
 
 # 2. Import multi-part .zip archives
-./immich-google-photos-import --state-file import-state.json ~/Downloads/takeout-*.zip
+immich-google-photos-import --state-file import-state.json ~/Downloads/takeout-*.zip
 
 # 3. Import multi-part .tgz / .tar.gz archives
-./immich-google-photos-import --state-file import-state.json ~/Downloads/takeout-*.tgz
+immich-google-photos-import --state-file import-state.json ~/Downloads/takeout-*.tgz
 
 # 4. Import all archive parts inside a directory (or an already-extracted Takeout directory)
-./immich-google-photos-import --state-file import-state.json ~/Downloads/google-takeout/
+immich-google-photos-import --state-file import-state.json ~/Downloads/google-takeout/
 ```
 
 ## Flags
@@ -99,9 +128,16 @@ export IMMICH_API_KEY="your-immich-api-key"
    - Applies Takeout metadata (`photoTakenTime`, `description`, GPS) via `PUT /api/assets/{id}`.
    - Creates/populates Immich albums and stacks `-edited` variants with their originals.
 
-## Development & Tests
+## Development & Releases
 
 ```bash
 go vet ./...
 go test -v -race ./...
+```
+
+To publish a new GitHub Release with prebuilt cross-platform binaries and SHA-256 checksums, push a `v*` tag:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
 ```
