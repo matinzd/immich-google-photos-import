@@ -46,7 +46,7 @@ resolve_version() {
   tag="${latest_url##*/}"
   if [ -z "$tag" ] || [ "$tag" = "latest" ] || [ "$tag" = "releases" ]; then
     echo "Could not resolve latest release tag from GitHub. You can install directly with Go:" >&2
-    echo "  go install github.com/${REPO}/cmd/${BIN}@latest" >&2
+    echo "  go install github.com/${REPO}@latest" >&2
     exit 1
   fi
   echo "$tag"

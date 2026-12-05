@@ -62,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/matinzd/immich-google-photos-import
 Requires Go 1.24+:
 
 ```bash
-go install github.com/matinzd/immich-google-photos-import/cmd/immich-google-photos-import@latest
+go install github.com/matinzd/immich-google-photos-import@latest
 ```
 
 ### Option 3: Prebuilt Binaries (GitHub Releases)
