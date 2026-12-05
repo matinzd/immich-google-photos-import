@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -45,9 +46,10 @@ func run(args []string) error {
 	fs := flag.NewFlagSet("immich-google-photos-import", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 
+	// Intentionally pass "" as default for url/api-key so --help never prints environment secrets.
 	var (
-		immichURL              = fs.String("url", os.Getenv("IMMICH_URL"), "Immich server URL (or set IMMICH_URL)")
-		apiKey                 = fs.String("api-key", os.Getenv("IMMICH_API_KEY"), "Immich API key (or set IMMICH_API_KEY)")
+		immichURL              = fs.String("url", "", "Immich server URL (falls back to IMMICH_URL env var)")
+		apiKey                 = fs.String("api-key", "", "Immich API key (falls back to IMMICH_API_KEY env var; env var recommended)")
 		concurrency            = fs.Int("concurrency", 4, "Number of concurrent upload workers")
 		dryRun                 = fs.Bool("dry-run", false, "Scan archives and show import plan without uploading")
 		noAlbums               = fs.Bool("no-albums", false, "Do not create or populate Immich albums")
@@ -55,11 +57,12 @@ func run(args []string) error {
 		includeTrashed         = fs.Bool("include-trashed", false, "Include items in Trash or marked trashed")
 		skipArchived           = fs.Bool("skip-archived", false, "Skip items in Archive or marked archived")
 		includeUntitledAlbums  = fs.Bool("include-untitled-albums", false, "Include Untitled / Untitled(n) albums")
+		overrideExifDate       = fs.Bool("override-exif-date", false, "Override EXIF capture date with UTC photoTakenTime from Takeout JSON")
 		updateExistingMetadata = fs.Bool("update-existing-metadata", false, "Update metadata on assets already present in Immich")
 		skipPreflight          = fs.Bool("skip-preflight", false, "Skip /assets/bulk-upload-check before uploading")
 		deviceID               = fs.String("device-id", "google-photos-takeout", "Device ID sent to Immich")
 		insecure               = fs.Bool("insecure", false, "Skip TLS certificate verification")
-		timeout                = fs.Duration("timeout", 5*time.Minute, "HTTP timeout per request")
+		timeout                = fs.Duration("timeout", 5*time.Minute, "Per-request response & upload-stall timeout")
 		retries                = fs.Int("retries", 3, "Retry attempts on transient errors (5xx/429/network)")
 		stateFile              = fs.String("state-file", "", "Optional checkpoint JSON file for resuming interrupted runs")
 		jsonReport             = fs.String("json-report", "", "Optional path to write a JSON summary report")
@@ -68,28 +71,7 @@ func run(args []string) error {
 	)
 
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, `immich-google-photos-import %s
-Import multi-part Google Photos Takeout archives (.zip, .tgz, .tar.gz, or extracted folders) into Immich.
-
-Usage:
-  immich-google-photos-import [flags] <takeout-path>...
-
-Examples:
-  # Multi-part zip archives
-  immich-google-photos-import --url https://immich.example.com --api-key "$IMMICH_API_KEY" takeout-*.zip
-
-  # Multi-part tgz / tar.gz archives
-  immich-google-photos-import --url http://localhost:2283 --api-key "$IMMICH_API_KEY" takeout-001.tgz takeout-002.tgz
-
-  # Directory containing all Takeout archive parts (or an already-extracted Takeout directory)
-  immich-google-photos-import --url http://localhost:2283 --api-key "$IMMICH_API_KEY" ./my-takeout-parts/
-
-  # Dry-run scan without uploading (works offline without --url/--api-key, or with them to check duplicates)
-  immich-google-photos-import --dry-run takeout-*.zip
-
-Flags:
-`, resolvedVersion())
-		fs.PrintDefaults()
+		printUsage(fs, os.Stderr)
 	}
 
 	if err := fs.Parse(args); err != nil {
@@ -104,6 +86,16 @@ Flags:
 		return nil
 	}
 
+	// Resolve credentials from environment variables only after parsing flags (so --help never prints secrets).
+	resolvedURL := strings.TrimSpace(*immichURL)
+	if resolvedURL == "" {
+		resolvedURL = strings.TrimSpace(os.Getenv("IMMICH_URL"))
+	}
+	resolvedAPIKey := strings.TrimSpace(*apiKey)
+	if resolvedAPIKey == "" {
+		resolvedAPIKey = strings.TrimSpace(os.Getenv("IMMICH_API_KEY"))
+	}
+
 	inputs := fs.Args()
 	if len(inputs) == 0 {
 		fs.Usage()
@@ -112,21 +104,29 @@ Flags:
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Release signal interception after the first signal so a second Ctrl-C forces immediate exit.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 
 	// Initialize and validate Immich client up front so bad credentials/URLs fail immediately.
-	var client *immich.Client
-	hasServerConfig := strings.TrimSpace(*immichURL) != "" || strings.TrimSpace(*apiKey) != ""
+	var (
+		client *immich.Client
+		userID string
+	)
+	hasServerConfig := resolvedURL != "" || resolvedAPIKey != ""
 	if !*dryRun || hasServerConfig {
-		if strings.TrimSpace(*immichURL) == "" {
+		if resolvedURL == "" {
 			return fmt.Errorf("missing --url (or IMMICH_URL environment variable)")
 		}
-		if strings.TrimSpace(*apiKey) == "" {
+		if resolvedAPIKey == "" {
 			return fmt.Errorf("missing --api-key (or IMMICH_API_KEY environment variable)")
 		}
 		var err error
 		client, err = immich.NewClient(immich.ClientOptions{
-			BaseURL:  *immichURL,
-			APIKey:   *apiKey,
+			BaseURL:  resolvedURL,
+			APIKey:   resolvedAPIKey,
 			Timeout:  *timeout,
 			Retries:  *retries,
 			Insecure: *insecure,
@@ -139,15 +139,18 @@ Flags:
 		if err != nil {
 			return fmt.Errorf("connect to Immich server: %w", err)
 		}
+		client.SetServerVersion(ver)
+
 		user, err := client.ValidateAuth(ctx)
 		if err != nil {
 			return fmt.Errorf("authenticate with Immich API key: %w", err)
 		}
+		userID = user.ID
 		fmt.Printf("Connected to Immich %s as %s (%s)\n", ver, user.Name, user.Email)
 	}
 
 	// Discover input archive parts / directories.
-	sources, err := archive.Discover(inputs)
+	sources, discoverWarnings, err := archive.DiscoverWithWarnings(inputs)
 	if err != nil {
 		return err
 	}
@@ -156,6 +159,10 @@ Flags:
 			_ = s.Close()
 		}
 	}()
+
+	for _, w := range discoverWarnings {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+	}
 
 	fmt.Printf("Discovered %d takeout source(s):\n", len(sources))
 	for i, s := range sources {
@@ -185,6 +192,9 @@ Flags:
 	printScanSummary(plan)
 
 	if len(plan.Assets) == 0 {
+		if plan.Stats.TotalEntries > 0 {
+			fmt.Fprintln(os.Stderr, "Warning: entries were found in the archive(s), but no Google Photos media files were recognized.")
+		}
 		fmt.Println("\nNo media assets found to import.")
 		return nil
 	}
@@ -201,10 +211,13 @@ Flags:
 	report, err := importer.Run(ctx, client, sources, plan, importer.Options{
 		Concurrency:            *concurrency,
 		DeviceID:               *deviceID,
+		ServerURL:              resolvedURL,
+		UserID:                 userID,
 		DryRun:                 *dryRun,
 		NoAlbums:               *noAlbums,
 		NoStackEdited:          *noStackEdited,
 		SkipPreflight:          *skipPreflight,
+		OverrideExifDate:       *overrideExifDate,
 		UpdateExistingMetadata: *updateExistingMetadata,
 		StateFile:              *stateFile,
 		Verbose:                *verbose,
@@ -248,6 +261,65 @@ Flags:
 	return nil
 }
 
+func printUsage(fs *flag.FlagSet, out io.Writer) {
+	fmt.Fprintf(out, `immich-google-photos-import %s
+Import multi-part Google Photos Takeout archives (.zip, .tgz, .tar.gz, or extracted folders) into Immich.
+
+Usage:
+  immich-google-photos-import [flags] <takeout-path>...
+
+Examples:
+  # Multi-part zip archives (credentials via IMMICH_URL and IMMICH_API_KEY env vars)
+  immich-google-photos-import takeout-*.zip
+
+  # Multi-part tgz / tar.gz archives
+  immich-google-photos-import takeout-001.tgz takeout-002.tgz
+
+  # Directory containing all Takeout archive parts (or an already-extracted Takeout directory)
+  immich-google-photos-import ./my-takeout-parts/
+
+  # Dry-run scan without uploading (works offline without --url/--api-key, or with them to check duplicates)
+  immich-google-photos-import --dry-run takeout-*.zip
+
+Flags:
+`, resolvedVersion())
+
+	fs.VisitAll(func(f *flag.Flag) {
+		typeName, usage := flag.UnquoteUsage(f)
+		header := "  --" + f.Name
+		if typeName != "" {
+			header += " " + typeName
+		}
+
+		defDisplay := formatFlagDefault(f)
+		fmt.Fprintf(out, "%s\n    \t%s (default: %s)\n", header, usage, defDisplay)
+	})
+}
+
+func formatFlagDefault(f *flag.Flag) string {
+	switch f.Name {
+	case "api-key":
+		if os.Getenv("IMMICH_API_KEY") != "" {
+			return "$IMMICH_API_KEY [set, redacted]"
+		}
+		return "$IMMICH_API_KEY"
+	case "url":
+		if os.Getenv("IMMICH_URL") != "" {
+			return "$IMMICH_URL [set]"
+		}
+		return "$IMMICH_URL"
+	}
+
+	typeName, _ := flag.UnquoteUsage(f)
+	if typeName == "string" {
+		if f.DefValue == "" {
+			return `""`
+		}
+		return fmt.Sprintf("%q", f.DefValue)
+	}
+	return f.DefValue
+}
+
 func printScanSummary(plan *takeout.ImportPlan) {
 	s := plan.Stats
 	fmt.Printf("\nScan Summary:\n")
@@ -262,6 +334,9 @@ func printScanSummary(plan *takeout.ImportPlan) {
 	if s.SkippedArchived > 0 {
 		fmt.Printf("  Skipped archived:    %d\n", s.SkippedArchived)
 	}
+	if s.ScanErrors > 0 {
+		fmt.Printf("  Scan read errors:    %d\n", s.ScanErrors)
+	}
 	fmt.Printf("  Albums detected:     %d\n", s.AlbumCount)
 	fmt.Printf("  Live Photo pairs:    %d\n", s.LivePhotoPairs)
 	fmt.Printf("  Edited photo stacks: %d\n", s.EditedStacks)
@@ -270,7 +345,7 @@ func printScanSummary(plan *takeout.ImportPlan) {
 func printFinalReport(r *importer.Report) {
 	fmt.Printf("\nImport Summary (%.1fs):\n", r.DurationSeconds)
 	if r.DryRun {
-		wouldUpload := r.Scan.UniqueAssets - r.AlreadyImported - r.ServerDuplicates - r.Unsupported
+		wouldUpload := r.Scan.UniqueAssets - r.AlreadyImported - r.ServerDuplicates - r.ServerTrashed - r.Unsupported
 		if wouldUpload < 0 {
 			wouldUpload = 0
 		}
@@ -282,6 +357,9 @@ func printFinalReport(r *importer.Report) {
 		if r.ServerDuplicates > 0 {
 			fmt.Printf("  Already in Immich:   %d\n", r.ServerDuplicates)
 		}
+		if r.ServerTrashed > 0 {
+			fmt.Printf("  In Immich Trash:     %d\n", r.ServerTrashed)
+		}
 		if r.Unsupported > 0 {
 			fmt.Printf("  Unsupported format:  %d\n", r.Unsupported)
 		}
@@ -290,6 +368,9 @@ func printFinalReport(r *importer.Report) {
 
 	fmt.Printf("  Uploaded:            %d\n", r.Uploaded)
 	fmt.Printf("  Already in Immich:   %d\n", r.ServerDuplicates)
+	if r.ServerTrashed > 0 {
+		fmt.Printf("  In Immich Trash:     %d\n", r.ServerTrashed)
+	}
 	if r.AlreadyImported > 0 {
 		fmt.Printf("  Skipped via state:   %d\n", r.AlreadyImported)
 	}
@@ -297,6 +378,9 @@ func printFinalReport(r *importer.Report) {
 		fmt.Printf("  Unsupported format:  %d\n", r.Unsupported)
 	}
 	fmt.Printf("  Metadata updated:    %d\n", r.MetadataUpdated)
+	if r.LivePhotosLinked > 0 {
+		fmt.Printf("  Live Photos linked:  %d\n", r.LivePhotosLinked)
+	}
 	fmt.Printf("  Albums created:      %d\n", r.AlbumsCreated)
 	fmt.Printf("  Albums updated:      %d\n", r.AlbumsUpdated)
 	fmt.Printf("  Stacks created:      %d\n", r.StacksCreated)
