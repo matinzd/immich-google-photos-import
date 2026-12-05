@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -18,12 +19,14 @@ import (
 
 // mediaOccurrence represents one media file found in one folder of one archive part.
 type mediaOccurrence struct {
-	entry      archive.Entry
-	folder     string
-	filename   string
-	sha1Hex    string
-	sha1Base64 string
-	sidecar    *SidecarJSON
+	entry           archive.Entry
+	product         string
+	confirmedPhotos bool
+	folder          string
+	filename        string
+	sha1Hex         string
+	sha1Base64      string
+	sidecar         *SidecarJSON
 }
 
 // ProgressFunc is called periodically during Pass 1 scanning.
@@ -33,12 +36,49 @@ type ProgressFunc func(sourceIdx, totalSources int, sourcePath string, entriesSc
 // reads all JSON sidecars and album metadata, hashes media files for exact deduplication,
 // resolves sidecars, albums, Live Photo pairs, and -edited photo stacks.
 func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progress ProgressFunc) (*ImportPlan, error) {
-	sidecarsByDir := make(map[string]*DirSidecarIndex)
-	albumMetaByDir := make(map[string]AlbumMetadataJSON)
-	var occurrences []*mediaOccurrence
+	// Keyed by product ("" for confirmed Photos root, or unknown product name pending structural verification).
+	sidecarsByProdDir := make(map[string]map[string]*DirSidecarIndex)
+	albumMetaByProdDir := make(map[string]map[string]AlbumMetadataJSON)
+	productLooksLikePhotos := make(map[string]bool)
+	productLooksLikePhotos[""] = true
+
+	var rawOccurrences []*mediaOccurrence
+	var scanErrors []ScanError
 
 	stats := ScanStats{
 		SourceCount: len(sources),
+	}
+
+	recordScanError := func(srcPath, entryPath string, err error) {
+		scanErrors = append(scanErrors, ScanError{
+			SourcePath: srcPath,
+			EntryPath:  entryPath,
+			Error:      err.Error(),
+		})
+		stats.ScanErrors++
+	}
+
+	addSidecar := func(prod, folder, filename string, sc SidecarJSON) {
+		byDir := sidecarsByProdDir[prod]
+		if byDir == nil {
+			byDir = make(map[string]*DirSidecarIndex)
+			sidecarsByProdDir[prod] = byDir
+		}
+		idx := byDir[folder]
+		if idx == nil {
+			idx = NewDirSidecarIndex()
+			byDir[folder] = idx
+		}
+		idx.Add(filename, sc)
+	}
+
+	addAlbumMeta := func(prod, folder string, am AlbumMetadataJSON) {
+		byDir := albumMetaByProdDir[prod]
+		if byDir == nil {
+			byDir = make(map[string]AlbumMetadataJSON)
+			albumMetaByProdDir[prod] = byDir
+		}
+		byDir[folder] = am
 	}
 
 	for sIdx, src := range sources {
@@ -56,44 +96,57 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 			if ShouldIgnorePath(entry.RawPath) {
 				return nil
 			}
-			folder, filename, ok := ExtractTakeoutRelPath(entry.RawPath)
+			parsed, ok := parseTakeoutPath(entry.RawPath)
 			if !ok {
 				return nil
+			}
+			prod := parsed.Product
+			if parsed.ConfirmedPhotos {
+				prod = ""
+			}
+			folder := parsed.Folder
+			filename := parsed.Filename
+
+			if prod != "" && (isYearFolderName(folder) || isDateOnlyFolderName(folder)) {
+				productLooksLikePhotos[prod] = true
 			}
 
 			lowerName := strings.ToLower(filename)
 
-			// Handle JSON metadata files (sidecars and album metadata.json).
+			// Handle JSON metadata files (sidecars and album metadata JSON, including localized names).
 			if strings.HasSuffix(lowerName, ".json") {
 				if entry.Size == 0 || entry.Size > 16*1024*1024 {
 					return nil
 				}
 				rc, err := open()
 				if err != nil {
-					return fmt.Errorf("open json %q in %q: %w", entry.RawPath, src.Path(), err)
+					recordScanError(src.Path(), entry.RawPath, fmt.Errorf("open json: %w", err))
+					return nil
 				}
-				raw, readErr := io.ReadAll(rc)
+				raw, readErr := readAllWithContext(ctx, rc)
 				_ = rc.Close()
 				if readErr != nil {
-					return fmt.Errorf("read json %q in %q: %w", entry.RawPath, src.Path(), readErr)
+					if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+						return readErr
+					}
+					recordScanError(src.Path(), entry.RawPath, fmt.Errorf("read json: %w", readErr))
+					return nil
 				}
 
-				if lowerName == "metadata.json" && folder != "" {
-					var am AlbumMetadataJSON
-					if json.Unmarshal(raw, &am) == nil && (am.Title != "" || am.Description != "" || am.Access != "") {
-						albumMetaByDir[folder] = am
+				if am, isAlbum := parseAlbumMetadataJSON(lowerName, folder, raw); isAlbum {
+					addAlbumMeta(prod, folder, am)
+					if prod != "" {
+						productLooksLikePhotos[prod] = true
 					}
 					return nil
 				}
 
 				var sc SidecarJSON
 				if json.Unmarshal(raw, &sc) == nil && sc.IsItemSidecar() {
-					idx := sidecarsByDir[folder]
-					if idx == nil {
-						idx = NewDirSidecarIndex()
-						sidecarsByDir[folder] = idx
+					addSidecar(prod, folder, filename, sc)
+					if prod != "" {
+						productLooksLikePhotos[prod] = true
 					}
-					idx.Add(filename, sc)
 				}
 				return nil
 			}
@@ -105,13 +158,18 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 
 			rc, err := open()
 			if err != nil {
-				return fmt.Errorf("open media %q in %q: %w", entry.RawPath, src.Path(), err)
+				recordScanError(src.Path(), entry.RawPath, fmt.Errorf("open media: %w", err))
+				return nil
 			}
 			h := sha1.New()
-			n, copyErr := io.Copy(h, rc)
+			n, copyErr := copyWithContext(ctx, h, rc)
 			_ = rc.Close()
 			if copyErr != nil {
-				return fmt.Errorf("hash media %q in %q: %w", entry.RawPath, src.Path(), copyErr)
+				if errors.Is(copyErr, context.Canceled) || errors.Is(copyErr, context.DeadlineExceeded) {
+					return copyErr
+				}
+				recordScanError(src.Path(), entry.RawPath, fmt.Errorf("hash media: %w", copyErr))
+				return nil
 			}
 			if n == 0 {
 				return nil
@@ -119,13 +177,14 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 			sum := h.Sum(nil)
 			entry.Size = n
 
-			stats.TotalMediaEntries++
-			occurrences = append(occurrences, &mediaOccurrence{
-				entry:      entry,
-				folder:     folder,
-				filename:   filename,
-				sha1Hex:    hex.EncodeToString(sum),
-				sha1Base64: base64.StdEncoding.EncodeToString(sum),
+			rawOccurrences = append(rawOccurrences, &mediaOccurrence{
+				entry:           entry,
+				product:         prod,
+				confirmedPhotos: parsed.ConfirmedPhotos,
+				folder:          folder,
+				filename:        filename,
+				sha1Hex:         hex.EncodeToString(sum),
+				sha1Base64:      base64.StdEncoding.EncodeToString(sum),
 			})
 			return nil
 		})
@@ -137,9 +196,39 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 		}
 	}
 
+	// Merge all confirmed and structurally-verified Google Photos product roots into unified dir maps.
+	sidecarsByDir := make(map[string]*DirSidecarIndex)
+	albumMetaByDir := make(map[string]AlbumMetadataJSON)
+
+	for prod, looksLike := range productLooksLikePhotos {
+		if !looksLike {
+			continue
+		}
+		for dir, idx := range sidecarsByProdDir[prod] {
+			dst := sidecarsByDir[dir]
+			if dst == nil {
+				dst = NewDirSidecarIndex()
+				sidecarsByDir[dir] = dst
+			}
+			for _, rec := range idx.records {
+				dst.Add(rec.Filename, rec.Data)
+			}
+		}
+		for dir, am := range albumMetaByProdDir[prod] {
+			albumMetaByDir[dir] = am
+		}
+	}
+
+	// Filter occurrences to confirmed/detected Google Photos products.
+	occurrences := make([]*mediaOccurrence, 0, len(rawOccurrences))
+	for _, occ := range rawOccurrences {
+		if occ.confirmedPhotos || productLooksLikePhotos[occ.product] {
+			occurrences = append(occurrences, occ)
+		}
+	}
+	stats.TotalMediaEntries = len(occurrences)
+
 	// Step 2: Match sidecars for every media occurrence across all parts (by directory).
-	// Also index occurrences per directory to support Live Photo companion metadata & pairing,
-	// and -edited photo stacking.
 	occsByDir := make(map[string][]*mediaOccurrence)
 	for _, occ := range occurrences {
 		occsByDir[occ.folder] = append(occsByDir[occ.folder], occ)
@@ -150,39 +239,67 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 		}
 	}
 
-	// Live Photo companion sidecar inheritance: if a video (e.g. IMG_1234.MP4) has no sidecar of its own,
-	// check if a same-stem still photo in the same directory has one.
+	// Sort directory names and per-directory occurrences for 100% deterministic pairing.
+	dirNames := make([]string, 0, len(occsByDir))
+	for dir := range occsByDir {
+		dirNames = append(dirNames, dir)
+	}
+	sort.Strings(dirNames)
+
 	livePhotoLinks := make(map[string]string) // photoSHA1 -> videoSHA1
 	editedLinks := make(map[string]string)    // editedSHA1 -> originalSHA1
 
-	for _, dirOccs := range occsByDir {
+	for _, dir := range dirNames {
+		dirOccs := occsByDir[dir]
+		sort.Slice(dirOccs, func(i, j int) bool {
+			li, lj := strings.ToLower(dirOccs[i].filename), strings.ToLower(dirOccs[j].filename)
+			if li != lj {
+				return li < lj
+			}
+			return dirOccs[i].sha1Hex < dirOccs[j].sha1Hex
+		})
+
 		imagesByStem := make(map[string]*mediaOccurrence)
-		videosByStem := make(map[string]*mediaOccurrence)
+		liveStillsByStem := make(map[string]*mediaOccurrence)
+		liveVideosByStem := make(map[string]*mediaOccurrence)
 		byLowerName := make(map[string]*mediaOccurrence)
 
 		for _, occ := range dirOccs {
 			lower := strings.ToLower(occ.filename)
-			byLowerName[lower] = occ
+			if _, exists := byLowerName[lower]; !exists {
+				byLowerName[lower] = occ
+			}
 			ext := strings.ToLower(path.Ext(lower))
 			stem := strings.TrimSuffix(lower, ext)
 			if IsImageExt(ext) {
 				if _, exists := imagesByStem[stem]; !exists {
 					imagesByStem[stem] = occ
 				}
-			} else if IsVideoExt(ext) {
-				if _, exists := videosByStem[stem]; !exists {
-					videosByStem[stem] = occ
+				if IsLivePhotoStillExt(ext) {
+					if _, exists := liveStillsByStem[stem]; !exists {
+						liveStillsByStem[stem] = occ
+					}
+				}
+			} else if IsLivePhotoVideoExt(ext) && occ.entry.Size <= MaxLivePhotoVideoBytes {
+				if _, exists := liveVideosByStem[stem]; !exists {
+					liveVideosByStem[stem] = occ
 				}
 			}
 		}
 
-		// Pair Live Photos (still image + companion .mp4/.mov with identical stem in the same directory).
-		for stem, imgOcc := range imagesByStem {
-			vidOcc, ok := videosByStem[stem]
+		// Pair Live Photos deterministically (HEIC/HEIF/JPG + MOV/MP4 <= 25 MiB with identical stem in same directory).
+		stillStems := make([]string, 0, len(liveStillsByStem))
+		for stem := range liveStillsByStem {
+			stillStems = append(stillStems, stem)
+		}
+		sort.Strings(stillStems)
+
+		for _, stem := range stillStems {
+			imgOcc := liveStillsByStem[stem]
+			vidOcc, ok := liveVideosByStem[stem]
 			if !ok || imgOcc.sha1Hex == vidOcc.sha1Hex {
 				continue
 			}
-			// Share sidecar if one side is missing it.
 			if vidOcc.sidecar == nil && imgOcc.sidecar != nil {
 				vidOcc.sidecar = imgOcc.sidecar
 			} else if imgOcc.sidecar == nil && vidOcc.sidecar != nil {
@@ -205,7 +322,6 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 				}
 				origOcc := byLowerName[strings.ToLower(origName)]
 				if origOcc == nil {
-					// Google Photos sometimes outputs edited JPEG from an original HEIC/PNG with same stem.
 					origStem := strings.ToLower(strings.TrimSuffix(origName, path.Ext(origName)))
 					origOcc = imagesByStem[origStem]
 				}
@@ -248,12 +364,15 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 		}
 		asset.CopyCount++
 
-		// Folder-level flags (Trash / Archive / Album).
-		if isTrashFolderName(occ.folder) {
-			asset.IsTrashed = true
-		}
-		if isArchiveFolderName(occ.folder) {
-			asset.IsArchived = true
+		// Folder-level Trash / Archive flags apply ONLY when the folder is NOT a user album with metadata.json.
+		_, hasAlbumMeta := albumMetaByDir[occ.folder]
+		if !hasAlbumMeta {
+			if isTrashFolderName(occ.folder) {
+				asset.IsTrashed = true
+			}
+			if isArchiveFolderName(occ.folder) {
+				asset.IsArchived = true
+			}
 		}
 
 		// Determine if this folder represents a user album.
@@ -293,8 +412,6 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 				asset.Latitude = geo.Latitude
 				asset.Longitude = geo.Longitude
 			}
-			// Restore untruncated original filename from sidecar title if it matches the same extension
-			// (avoid renaming an -edited photo or Live Photo video to the original's title).
 			if sc.Title != "" && len(sc.Title) > len(asset.Filename) {
 				if strings.EqualFold(path.Ext(sc.Title), path.Ext(asset.Filename)) {
 					if _, isEd := StripEditedSuffix(asset.Filename); !isEd {
@@ -319,7 +436,6 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 			continue
 		}
 
-		// Attach sorted album names.
 		if aset := albumSetBySHA1[sha]; len(aset) > 0 {
 			asset.Albums = make([]string, 0, len(aset))
 			for name := range aset {
@@ -355,9 +471,10 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 		stats.LivePhotoPairs++
 	}
 
-	// Step 6: Wire up -edited stacks (edited photo as primary cover, original underneath).
+	// Step 6: Wire up -edited stacks, merging multiple edited variants of the same original into one stack.
 	var stacks []*StackPlan
 	if !opts.NoStackEdited {
+		editedByOrig := make(map[string][]string)
 		for editedSHA, origSHA := range editedLinks {
 			edited, okE := filteredBySHA1[editedSHA]
 			_, okO := filteredBySHA1[origSHA]
@@ -365,8 +482,14 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 				continue
 			}
 			edited.OriginalOfEditedSHA1 = origSHA
+			editedByOrig[origSHA] = append(editedByOrig[origSHA], editedSHA)
+		}
+		for origSHA, editedSHAs := range editedByOrig {
+			sort.Strings(editedSHAs)
+			// Edited variant(s) first so the primary cover is the edited photo, original underneath.
+			members := append(append([]string(nil), editedSHAs...), origSHA)
 			stacks = append(stacks, &StackPlan{
-				AssetSHA1s: []string{editedSHA, origSHA},
+				AssetSHA1s: members,
 			})
 		}
 		sort.Slice(stacks, func(i, j int) bool {
@@ -389,7 +512,6 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 	// Step 7: Build AlbumPlans.
 	albumMembers := make(map[string][]string)
 	for _, asset := range assets {
-		// Don't add hidden Live Photo companion videos separately to albums when the photo itself is in the album.
 		if asset.IsLivePhotoVideo {
 			continue
 		}
@@ -412,19 +534,64 @@ func Scan(ctx context.Context, sources []archive.Source, opts ScanOptions, progr
 	stats.AlbumCount = len(albums)
 
 	return &ImportPlan{
-		Assets: assets,
-		BySHA1: filteredBySHA1,
-		Albums: albums,
-		Stacks: stacks,
-		Stats:  stats,
+		Assets:     assets,
+		BySHA1:     filteredBySHA1,
+		Albums:     albums,
+		Stacks:     stacks,
+		ScanErrors: scanErrors,
+		Stats:      stats,
 	}, nil
 }
 
+// parseAlbumMetadataJSON recognizes both English "metadata.json" and localized album metadata files
+// (such as "Metadaten.json", "metadatos.json", "métadonnées.json") by filename and JSON structure.
+func parseAlbumMetadataJSON(lowerFilename, folder string, raw []byte) (AlbumMetadataJSON, bool) {
+	if folder == "" {
+		return AlbumMetadataJSON{}, false
+	}
+
+	// Distinguish from item sidecars: item sidecars have photoTakenTime, creationTime, imageViews, or url.
+	var probe struct {
+		Title          string        `json:"title"`
+		Description    string        `json:"description"`
+		Access         string        `json:"access"`
+		Date           TimestampJSON `json:"date"`
+		Location       string        `json:"location"`
+		PhotoTakenTime TimestampJSON `json:"photoTakenTime"`
+		CreationTime   TimestampJSON `json:"creationTime"`
+		ImageViews     string        `json:"imageViews"`
+		URL            string        `json:"url"`
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return AlbumMetadataJSON{}, false
+	}
+
+	hasItemFields := probe.PhotoTakenTime.Timestamp != "" || probe.CreationTime.Timestamp != "" || probe.ImageViews != "" || probe.URL != ""
+	if hasItemFields {
+		return AlbumMetadataJSON{}, false
+	}
+
+	if lowerFilename == "metadata.json" || probe.Access != "" || (probe.Date.Timestamp != "" && (probe.Title != "" || probe.Description != "")) {
+		if probe.Title != "" || probe.Description != "" || probe.Access != "" {
+			return AlbumMetadataJSON{
+				Title:       probe.Title,
+				Description: probe.Description,
+				Access:      probe.Access,
+				Date:        probe.Date,
+				Location:    probe.Location,
+			}, true
+		}
+	}
+	return AlbumMetadataJSON{}, false
+}
+
 func resolveAlbumForFolder(folder string, albumMeta map[string]AlbumMetadataJSON, opts ScanOptions) (name, desc string, ok bool) {
-	if folder == "" || isSpecialNonAlbumFolder(folder) {
+	if folder == "" {
 		return "", "", false
 	}
 
+	// If a folder explicitly has an album metadata.json (even if named "Archive" or "2023-05-01"),
+	// honor it as a user album!
 	if am, hasMeta := albumMeta[folder]; hasMeta {
 		title := strings.TrimSpace(am.Title)
 		if title == "" {
@@ -436,7 +603,10 @@ func resolveAlbumForFolder(folder string, albumMeta map[string]AlbumMetadataJSON
 		return title, strings.TrimSpace(am.Description), true
 	}
 
-	// No metadata.json, but folder is not a year/special folder (e.g. older Takeout or custom album folder).
+	if isSpecialNonAlbumFolder(folder) {
+		return "", "", false
+	}
+
 	base := strings.TrimSpace(path.Base(folder))
 	if base == "" || (!opts.IncludeUntitledAlbums && isUntitledAlbumName(base)) {
 		return "", "", false
@@ -452,8 +622,51 @@ func fallbackTime(t time.Time) time.Time {
 }
 
 func sanitizeDisplayFilename(name string) string {
-	// Keep only the basename and strip path separators just in case.
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = path.Base(name)
 	return strings.TrimSpace(name)
+}
+
+func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
+	buf := make([]byte, 64*1024)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			wn, werr := dst.Write(buf[:n])
+			total += int64(wn)
+			if werr != nil {
+				return total, werr
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
+	}
+}
+
+func readAllWithContext(ctx context.Context, src io.Reader) ([]byte, error) {
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 32*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := src.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+		}
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 }

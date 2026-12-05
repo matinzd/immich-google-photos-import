@@ -13,13 +13,13 @@ type TimestampJSON struct {
 	Formatted string `json:"formatted"`
 }
 
-// Time parses the Unix epoch timestamp in seconds.
+// Time parses the Unix epoch timestamp in seconds (including negative pre-1970 timestamps).
 func (t TimestampJSON) Time() (time.Time, bool) {
 	if t.Timestamp == "" {
 		return time.Time{}, false
 	}
 	sec, err := strconv.ParseInt(t.Timestamp, 10, 64)
-	if err != nil || sec <= 0 {
+	if err != nil || sec == 0 {
 		return time.Time{}, false
 	}
 	return time.Unix(sec, 0).UTC(), true
@@ -100,6 +100,14 @@ type AlbumMetadataJSON struct {
 	Description string        `json:"description"`
 	Access      string        `json:"access"`
 	Date        TimestampJSON `json:"date"`
+	Location    string        `json:"location"`
+}
+
+// ScanError records a non-fatal per-entry read/hash failure during Pass 1 scanning.
+type ScanError struct {
+	SourcePath string `json:"sourcePath"`
+	EntryPath  string `json:"entryPath"`
+	Error      string `json:"error"`
 }
 
 // UniqueAsset represents a single deduplicated photo or video to import into Immich.
@@ -177,14 +185,16 @@ type ScanStats struct {
 	AlbumCount        int   `json:"albumCount"`
 	LivePhotoPairs    int   `json:"livePhotoPairs"`
 	EditedStacks      int   `json:"editedStacks"`
+	ScanErrors        int   `json:"scanErrors"`
 	TotalUniqueBytes  int64 `json:"totalUniqueBytes"`
 }
 
 // ImportPlan is the fully resolved, cross-part plan ready for Pass 2 execution.
 type ImportPlan struct {
-	Assets []*UniqueAsset
-	BySHA1 map[string]*UniqueAsset
-	Albums []*AlbumPlan
-	Stacks []*StackPlan
-	Stats  ScanStats
+	Assets     []*UniqueAsset
+	BySHA1     map[string]*UniqueAsset
+	Albums     []*AlbumPlan
+	Stacks     []*StackPlan
+	ScanErrors []ScanError
+	Stats      ScanStats
 }

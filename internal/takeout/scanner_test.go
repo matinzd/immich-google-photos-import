@@ -221,6 +221,73 @@ func TestMultiPartCrossArchiveScan(t *testing.T) {
 	}
 }
 
+func TestExtractedMultiPartLayoutAndLocalizedFeatures(t *testing.T) {
+	root := t.TempDir()
+
+	// Simulate extracting takeout-001.zip and takeout-002.zip into sibling subdirectories,
+	// using an unlisted localized Google Photos root name ("Google Photos CustomLocale"),
+	// localized album metadata ("Metadaten.json"), a user album literally named "Archive",
+	// a pre-1970 timestamp, and a Drive photo that must be skipped!
+	files := map[string]string{
+		"takeout-001/Takeout/Google Photos CustomLocale/Photos from 1965/vintage.jpg": "vintage-bytes",
+		"takeout-002/Takeout/Google Photos CustomLocale/Photos from 1965/vintage.jpg.supplemental-metadata.json": `{
+			"title": "vintage.jpg",
+			"description": "Family scan from 1965",
+			"photoTakenTime": {"timestamp": "-157766400"}
+		}`,
+		"takeout-001/Takeout/Google Photos CustomLocale/Archive/Metadaten.json": `{"title": "Archive", "description": "My project archive", "access": "PRIVATE"}`,
+		"takeout-001/Takeout/Google Photos CustomLocale/Archive/project.jpg":    "project-bytes",
+		"takeout-001/Takeout/Drive/spreadsheet_chart.png":                       "drive-png-bytes",
+	}
+
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sources, err := archive.Discover([]string{root})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	plan, err := Scan(context.Background(), sources, ScanOptions{}, nil)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+
+	if plan.Stats.UniqueAssets != 2 {
+		t.Fatalf("expected 2 unique assets (excluding Drive), got %d", plan.Stats.UniqueAssets)
+	}
+
+	byName := make(map[string]*UniqueAsset)
+	for _, a := range plan.Assets {
+		byName[a.Filename] = a
+	}
+
+	vintage := byName["vintage.jpg"]
+	if vintage == nil || !vintage.MatchedSidecar {
+		t.Fatalf("expected vintage.jpg to match sidecar across extracted parts: %+v", vintage)
+	}
+	if vintage.TakenAt.Year() != 1965 {
+		t.Errorf("expected pre-1970 year 1965, got %v", vintage.TakenAt)
+	}
+
+	proj := byName["project.jpg"]
+	if proj == nil {
+		t.Fatal("missing project.jpg")
+	}
+	if proj.IsArchived {
+		t.Errorf("user album named 'Archive' with Metadaten.json must NOT mark assets as archived")
+	}
+	if len(proj.Albums) != 1 || proj.Albums[0] != "Archive" {
+		t.Errorf("expected project.jpg in album 'Archive', got %v", proj.Albums)
+	}
+}
+
 func writeZip(t *testing.T, path string, files map[string]string) {
 	t.Helper()
 	f, err := os.Create(path)

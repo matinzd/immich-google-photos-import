@@ -6,6 +6,10 @@ import (
 	"strings"
 )
 
+// MaxLivePhotoVideoBytes caps the size of a video that can be auto-paired as a Live Photo / Motion Photo
+// companion video, avoiding false pairings with full-length movies that happen to share a stem.
+const MaxLivePhotoVideoBytes = 25 * 1024 * 1024 // 25 MiB
+
 var imageExts = map[string]string{
 	".jpg":  "image/jpeg",
 	".jpeg": "image/jpeg",
@@ -64,6 +68,26 @@ func IsVideoExt(ext string) bool {
 	return ok
 }
 
+// IsLivePhotoStillExt reports whether ext is a still-image format used by Apple Live Photos / Motion Photos.
+func IsLivePhotoStillExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".heic", ".heif", ".jpg", ".jpeg":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLivePhotoVideoExt reports whether ext is a companion-video format used by Apple Live Photos / Motion Photos.
+func IsLivePhotoVideoExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".mov", ".mp4":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsMediaFilename reports whether name has a supported photo or video extension.
 func IsMediaFilename(name string) bool {
 	ext := strings.ToLower(path.Ext(name))
@@ -101,7 +125,7 @@ func ShouldIgnorePath(rawPath string) bool {
 	return false
 }
 
-// googlePhotosRootNames lists localized names of the "Google Photos" top-level folder inside Takeout.
+// googlePhotosRootNames lists known localized names of the "Google Photos" top-level folder inside Takeout.
 var googlePhotosRootNames = map[string]bool{
 	"google photos":      true,
 	"google fotos":       true,
@@ -113,56 +137,144 @@ var googlePhotosRootNames = map[string]bool{
 	"google foton":       true,
 	"google kuvat":       true,
 	"google bilder":      true,
+	"google ảnh":         true,
 	"google フォト":         true,
 	"google фото":        true,
 	"google 相册":          true,
 	"google 相簿":          true,
 	"google 포토":          true,
 	"google fotoğraflar": true,
+	"google φωτογραφίες": true,
+	"صور google":         true,
+	"תמונות google":      true,
 	"zdjęcia google":     true,
 }
 
-// ExtractTakeoutRelPath strips leading "Takeout/Google Photos/" (or localized variants)
-// and returns (folder, filename, ok). ok is false if the path belongs to a different
-// Takeout product (e.g. "Takeout/Drive/...") or is a root-level non-folder Takeout file.
-func ExtractTakeoutRelPath(rawPath string) (folder string, filename string, ok bool) {
+// knownNonPhotosProducts lists other common Google Takeout product folders that must never be imported
+// as Google Photos even if they happen to contain image/video files.
+var knownNonPhotosProducts = map[string]bool{
+	"drive":                                true,
+	"mail":                                 true,
+	"gmail":                                true,
+	"youtube":                              true,
+	"youtube and youtube music":            true,
+	"chrome":                               true,
+	"calendar":                             true,
+	"contacts":                             true,
+	"keep":                                 true,
+	"location history":                     true,
+	"location history (timeline)":          true,
+	"maps":                                 true,
+	"maps (your places)":                   true,
+	"my activity":                          true,
+	"tasks":                                true,
+	"voice":                                true,
+	"google chat":                          true,
+	"hangouts":                             true,
+	"fit":                                  true,
+	"google play store":                    true,
+	"google pay":                           true,
+	"home app":                             true,
+	"blogger":                              true,
+	"classroom":                            true,
+	"saved":                                true,
+	"android device configuration service": true,
+}
+
+// parsedTakeoutPath holds a path normalized relative to the Google Photos root.
+type parsedTakeoutPath struct {
+	// Product is the Takeout product directory name if discovered under a "Takeout/" segment
+	// with an unrecognized product name (used for dynamic locale auto-detection).
+	Product string
+	// ConfirmedPhotos is true when the path came from a recognized Google Photos root or bare photos layout.
+	ConfirmedPhotos bool
+	Folder          string
+	Filename        string
+}
+
+// parseTakeoutPath locates a "Takeout/<product>/" or "Google Photos/" segment anywhere in rawPath
+// (handling both archive roots and extracted multi-part layouts such as "takeout-001/Takeout/Google Photos/...").
+func parseTakeoutPath(rawPath string) (parsedTakeoutPath, bool) {
 	cleaned := strings.Trim(path.Clean(rawPath), "/")
 	if cleaned == "" || cleaned == "." {
-		return "", "", false
+		return parsedTakeoutPath{}, false
 	}
 
 	parts := strings.Split(cleaned, "/")
 
-	// Find "Takeout" prefix if present.
-	if len(parts) >= 2 && strings.EqualFold(parts[0], "takeout") {
-		parts = parts[1:]
-		// Inside Takeout/, the first segment is the Google product name.
-		if len(parts) < 2 {
-			// Root-level file inside Takeout/ (like archive_browser.html)
-			return "", "", false
+	// 1. Search for a "Takeout" segment anywhere in the path (handles extracted multi-part dirs).
+	takeoutIdx := -1
+	for i, seg := range parts {
+		if strings.EqualFold(seg, "takeout") {
+			takeoutIdx = i
+			break
 		}
-		if googlePhotosRootNames[strings.ToLower(parts[0])] {
-			parts = parts[1:]
-		} else if !looksLikePhotosFolder(parts[0]) {
-			// Belongs to another Takeout product (Drive, Mail, YouTube, etc.)
-			return "", "", false
-		}
-	} else if len(parts) >= 2 && googlePhotosRootNames[strings.ToLower(parts[0])] {
-		parts = parts[1:]
 	}
 
+	if takeoutIdx >= 0 {
+		rest := parts[takeoutIdx+1:]
+		// Need at least <product>/<file> (files directly under Takeout/ like archive_browser.html are skipped).
+		if len(rest) < 2 {
+			return parsedTakeoutPath{}, false
+		}
+		prodLower := strings.ToLower(rest[0])
+		if googlePhotosRootNames[prodLower] {
+			return splitPhotosRel(rest[1:], "", true)
+		}
+		if looksLikePhotosFolder(rest[0]) {
+			return splitPhotosRel(rest, "", true)
+		}
+		if knownNonPhotosProducts[prodLower] {
+			return parsedTakeoutPath{}, false
+		}
+		// Unknown Takeout product name: could be an unlisted localized Google Photos root (e.g. another language)
+		// or another Takeout product. Defer decision to Pass 1 structural detection!
+		return splitPhotosRel(rest[1:], prodLower, false)
+	}
+
+	// 2. No "Takeout" segment: search for a known localized "Google Photos" segment anywhere in the path.
+	for i, seg := range parts {
+		if googlePhotosRootNames[strings.ToLower(seg)] {
+			return splitPhotosRel(parts[i+1:], "", true)
+		}
+	}
+
+	// 3. Bare folder layout (e.g. user pointed directly at extracted "Google Photos/" directory).
+	return splitPhotosRel(parts, "", true)
+}
+
+func splitPhotosRel(parts []string, product string, confirmed bool) (parsedTakeoutPath, bool) {
+	if len(parts) == 0 {
+		return parsedTakeoutPath{}, false
+	}
 	if len(parts) == 1 {
-		// File sitting directly in Google Photos root (e.g., print-subscriptions.json, shared_album_comments.json)
-		return "", parts[0], true
+		return parsedTakeoutPath{
+			Product:         product,
+			ConfirmedPhotos: confirmed,
+			Folder:          "",
+			Filename:        parts[0],
+		}, true
 	}
+	return parsedTakeoutPath{
+		Product:         product,
+		ConfirmedPhotos: confirmed,
+		Folder:          strings.Join(parts[:len(parts)-1], "/"),
+		Filename:        parts[len(parts)-1],
+	}, true
+}
 
-	filename = parts[len(parts)-1]
-	folder = strings.Join(parts[:len(parts)-1], "/")
-	return folder, filename, true
+// ExtractTakeoutRelPath strips leading Takeout / Google Photos prefixes and returns (folder, filename, ok).
+// It returns ok=false for known non-Photos Takeout products and top-level Takeout files.
+func ExtractTakeoutRelPath(rawPath string) (folder string, filename string, ok bool) {
+	p, ok := parseTakeoutPath(rawPath)
+	if !ok || !p.ConfirmedPhotos {
+		return "", "", false
+	}
+	return p.Folder, p.Filename, true
 }
 
 func looksLikePhotosFolder(seg string) bool {
-	return isYearFolderName(seg) || isTrashFolderName(seg) || isArchiveFolderName(seg)
+	return isYearFolderName(seg) || isDateOnlyFolderName(seg) || isTrashFolderName(seg) || isArchiveFolderName(seg)
 }
 
 // Common localized year-folder patterns in Google Photos Takeout.
@@ -177,10 +289,14 @@ var yearFolderPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)^zdjęcia\s+z\s+roku\s+\d{4}$`),
 	regexp.MustCompile(`(?i)^fotky\s+z\s+roku\s+\d{4}$`),
 	regexp.MustCompile(`(?i)^фото\s+за\s+\d{4}(\s+год)?$`),
+	regexp.MustCompile(`(?i)^ảnh\s+từ\s+năm\s+\d{4}$`),
 	regexp.MustCompile(`^\d{4}年の写真$`),
 	regexp.MustCompile(`^\d{4}년\s*사진$`),
 	regexp.MustCompile(`^\d{4}\s*年的照片$`),
 }
+
+// Old Google Photos Takeout chronological buckets like "2016-05-21".
+var dateOnlyFolderPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 
 var untitledFolderPattern = regexp.MustCompile(`(?i)^untitled(\s*\(\d+\))?$`)
 
@@ -194,9 +310,17 @@ func isYearFolderName(name string) bool {
 	return false
 }
 
+func isDateOnlyFolderName(name string) bool {
+	return dateOnlyFolderPattern.MatchString(path.Base(name))
+}
+
 func isTrashFolderName(name string) bool {
-	switch strings.ToLower(path.Base(name)) {
-	case "trash", "bin", "papierkorb", "corbeille", "papelera", "cestino", "prullenbak", "kosz", "корзина", "ゴミ箱", "휴지통", "回收站":
+	// Only top-level Trash folder (not a nested path).
+	if strings.Contains(name, "/") {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "trash", "bin", "papierkorb", "corbeille", "papelera", "cestino", "prullenbak", "kosz", "корзина", "ゴミ箱", "휴지통", "回收站", "thùng rác":
 		return true
 	default:
 		return false
@@ -204,8 +328,11 @@ func isTrashFolderName(name string) bool {
 }
 
 func isArchiveFolderName(name string) bool {
-	switch strings.ToLower(path.Base(name)) {
-	case "archive", "archiv", "archivo", "archivio", "archief", "archiwum", "архив", "アーカイブ", "보관함", "归档":
+	if strings.Contains(name, "/") {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "archive", "archiv", "archivo", "archivio", "archief", "archiwum", "архив", "アーカイブ", "보관함", "归档", "lưu trữ":
 		return true
 	default:
 		return false
@@ -218,7 +345,7 @@ func isSpecialNonAlbumFolder(name string) bool {
 	case "", ".", "failed videos", "locked folder", "print subscriptions", "shared album comments", "hangout", "profile photos":
 		return true
 	}
-	return isYearFolderName(name) || isTrashFolderName(name) || isArchiveFolderName(name)
+	return isYearFolderName(name) || isDateOnlyFolderName(name) || isTrashFolderName(name) || isArchiveFolderName(name)
 }
 
 func isUntitledAlbumName(name string) bool {
