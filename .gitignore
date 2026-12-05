@@ -1,0 +1,16 @@
+# Binaries
+/immich-google-photos-import
+*.exe
+*.out
+*.test
+
+# Coverage
+coverage.out
+
+# Local state/reports
+*.state.json
+import-report.json
+
+# OS files
+.DS_Store
+Thumbs.db

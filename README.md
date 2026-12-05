@@ -1,0 +1,107 @@
+# immich-google-photos-import
+
+A fast, zero-dependency Go CLI tool for importing **Google Photos Takeout** archives (`.zip`, `.tgz`, `.tar.gz`, or already-extracted folders) — including **multi-part** exports — directly into [Immich](https://immich.app/) without extracting archives to disk.
+
+## Features
+
+- **Multi-part `.zip`, `.tgz`, `.tar.gz`, and extracted directories**: Pass multiple archive parts, shell globs (`takeout-*.zip`, `takeout-*.tgz`), a directory containing all parts, or even a mix of `.zip` and `.tgz` parts.
+- **No full extraction required**: Reads `.zip` parts with random access and streams `.tgz`/`.tar.gz` parts in bounded memory/spool space.
+- **Cross-part sidecar matching**: Resolves JSON metadata even when a media file and its sidecar live in different archive parts, including Google Takeout quirks:
+  - Modern `.supplemental-metadata.json` and legacy `.json` sidecars
+  - Google's 46–51 character filename truncation (`.suppl.json`, `.supplemental-m.json`, truncated extensions)
+  - Shifted duplicate counters (`IMG_1234(1).jpg` ↔ `IMG_1234.jpg.supplemental-metadata(1).json`)
+  - Sanitized special characters via internal JSON `"title"` fallback
+  - Localized `-edited` variants inheriting their original photo's metadata
+- **Cross-folder & cross-part deduplication**: Deduplicates identical media files across year folders and album folders by SHA-1 before uploading, merging all album memberships and metadata flags.
+- **Immich preflight deduplication**: Uses `POST /api/assets/bulk-upload-check` (Base64 SHA-1) so assets already on your Immich server are not re-uploaded while still being added to their albums.
+- **Full metadata preservation**: Applies `photoTakenTime`, `description`, GPS coordinates (`geoData`), `favorited`, and `archived` (`visibility: "archive"`, with automatic fallback to legacy `isArchived` for older Immich versions).
+- **Albums**: Recreates Google Photos albums (using `metadata.json` titles and descriptions) or appends to existing Immich albums.
+- **Live Photos**: Pairs still images (`.HEIC`/`.JPG`) with companion videos (`.MP4`/`.MOV`) across parts and always uploads the video first to link `livePhotoVideoId`.
+- **Edited photo stacking**: Stacks `-edited` versions with their originals (`POST /api/stacks`) with the edited photo as the primary cover.
+- **Resumable & dry-run friendly**: Supports `--dry-run`, `--state-file` checkpoints with graceful `Ctrl-C` handling, retries with backoff, and `--json-report`.
+
+## Requesting Your Google Photos Data (Google Takeout)
+
+1. Go to [Google Takeout](https://takeout.google.com/) and sign in to your Google account.
+2. Under **Select data to include**, click **Deselect all**.
+3. Scroll down and check **Google Photos**.
+   - Click **All photo albums included** if you want to select specific years or albums. For a complete migration (including all albums and chronological folders), leave everything selected.
+4. Scroll to the bottom and click **Next step**.
+5. Configure the export options:
+   - **Destination**: Choose **Send download link via email** (or your preferred cloud storage option).
+   - **Frequency**: **Export once**.
+   - **File type**: `.zip` is recommended (allows direct random-access uploads without spooling), though `.tgz` is also fully supported.
+   - **File size**: Choose `10 GB` or `50 GB` to minimize the number of archive parts you have to download. Note that Google Takeout splits archives larger than 2 GB using ZIP64 (supported by this tool) or multiple parts automatically.
+6. Click **Create export**. Google will prepare your archive(s) and email you when they are ready (this can take anywhere from a few minutes to a couple of days for large libraries).
+7. Download **all** archive parts (e.g., `takeout-...-001.zip`, `takeout-...-002.zip`, ...) into a single folder.
+   - **Do not extract them** — this tool reads `.zip` and `.tgz` parts directly.
+   - **Pass all parts together** in a single run so photos, sidecar `.json` files, albums, and Live Photos split across different archive parts are matched properly.
+
+> **Tip (Immich API Key):** In Immich, go to **Account Settings → API Keys → New API Key** to create the key used with `--api-key` / `IMMICH_API_KEY`.
+
+## Build
+
+Requires Go 1.24+ (zero external dependencies):
+
+```bash
+go build -o immich-google-photos-import ./cmd/immich-google-photos-import
+```
+
+## Usage
+
+```bash
+# Set credentials via environment variables (recommended) or --url / --api-key flags
+export IMMICH_URL="https://photos.example.com"
+export IMMICH_API_KEY="your-immich-api-key"
+
+# 1. Preview what will be imported (offline or with Immich duplicate check)
+./immich-google-photos-import --dry-run ~/Downloads/takeout-*.zip
+
+# 2. Import multi-part .zip archives
+./immich-google-photos-import --state-file import-state.json ~/Downloads/takeout-*.zip
+
+# 3. Import multi-part .tgz / .tar.gz archives
+./immich-google-photos-import --state-file import-state.json ~/Downloads/takeout-*.tgz
+
+# 4. Import all archive parts inside a directory (or an already-extracted Takeout directory)
+./immich-google-photos-import --state-file import-state.json ~/Downloads/google-takeout/
+```
+
+## Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--url` | `$IMMICH_URL` | Immich server URL (e.g. `http://localhost:2283` or `https://photos.example.com`) |
+| `--api-key` | `$IMMICH_API_KEY` | Immich API key |
+| `--concurrency` | `4` | Concurrent upload workers |
+| `--dry-run` | `false` | Scan and print plan without uploading or modifying Immich |
+| `--no-albums` | `false` | Skip creating/updating Immich albums |
+| `--no-stack-edited` | `false` | Do not stack `-edited` photos with their originals |
+| `--include-trashed` | `false` | Include items in Trash or marked `trashed: true` |
+| `--skip-archived` | `false` | Skip items in Archive or marked `archived: true` |
+| `--include-untitled-albums` | `false` | Create albums named `Untitled` / `Untitled(n)` |
+| `--update-existing-metadata` | `false` | Apply Takeout metadata to assets already present on Immich |
+| `--skip-preflight` | `false` | Skip `POST /api/assets/bulk-upload-check` |
+| `--device-id` | `google-photos-takeout` | `deviceId` sent to Immich |
+| `--insecure` | `false` | Skip TLS certificate verification |
+| `--timeout` | `5m` | HTTP timeout per request |
+| `--retries` | `3` | Retry attempts on transient network/5xx/429 errors |
+| `--state-file` | `""` | Path to JSON checkpoint file for resuming interrupted runs |
+| `--json-report` | `""` | Write detailed JSON summary report to path |
+| `--verbose` | `false` | Verbose per-file output |
+
+## How It Works
+
+1. **Pass 1 (Global Scan & Index)**: Walks all archive parts, loads all `.json` sidecars and album `metadata.json` files into memory, hashes media files (SHA-1), resolves cross-part sidecar matches, deduplicates copies across year/album folders, and pairs Live Photos and `-edited` stacks.
+2. **Pass 2 (Upload & Organize)**:
+   - Checks `--state-file` and `POST /api/assets/bulk-upload-check` to skip already-imported assets while keeping their Immich IDs for albums and stacks.
+   - Uploads Live Photo companion videos before their still images (even across `.zip` and `.tgz` parts, reading each `.tgz` at most once in Pass 2).
+   - Applies Takeout metadata (`photoTakenTime`, `description`, GPS) via `PUT /api/assets/{id}`.
+   - Creates/populates Immich albums and stacks `-edited` variants with their originals.
+
+## Development & Tests
+
+```bash
+go vet ./...
+go test -v -race ./...
+```
