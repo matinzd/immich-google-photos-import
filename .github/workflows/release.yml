@@ -21,57 +21,11 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Vet & Test
-        run: |
-          go vet ./...
-          go test -race -count=1 ./...
+      - name: Run checks
+        run: make check
 
       - name: Build release archives
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          BIN="immich-google-photos-import"
-          VERSION="${TAG#v}"
-          mkdir -p dist
-
-          targets=(
-            "darwin amd64"
-            "darwin arm64"
-            "linux amd64"
-            "linux arm64"
-            "windows amd64"
-            "windows arm64"
-          )
-
-          for target in "${targets[@]}"; do
-            read -r goos goarch <<< "$target"
-            stage="$(mktemp -d)"
-            ext=""
-            if [ "$goos" = "windows" ]; then
-              ext=".exe"
-            fi
-
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-              go build -trimpath \
-                -ldflags="-s -w -X main.version=${TAG}" \
-                -o "${stage}/${BIN}${ext}" \
-                ./cmd/immich-google-photos-import
-
-            cp README.md "${stage}/"
-
-            archive_base="${BIN}_${VERSION}_${goos}_${goarch}"
-            if [ "$goos" = "windows" ]; then
-              (cd "$stage" && zip -q -r "${GITHUB_WORKSPACE}/dist/${archive_base}.zip" "${BIN}${ext}" README.md)
-            else
-              tar -C "$stage" -czf "dist/${archive_base}.tar.gz" "${BIN}${ext}" README.md
-            fi
-
-            rm -rf "$stage"
-          done
-
-          (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)
-          ls -lh dist
+        run: make dist VERSION="${{ github.ref_name }}"
 
       - name: Create GitHub Release
         env:

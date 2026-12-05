@@ -1,5 +1,6 @@
 # Binaries
 /immich-google-photos-import
+/dist/
 *.exe
 *.out
 *.test

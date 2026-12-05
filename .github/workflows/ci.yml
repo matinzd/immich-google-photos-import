@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   test:
-    name: Vet & Test
+    name: Format, Vet & Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -22,20 +22,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Check formatting
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "The following files are not gofmt-formatted:"
-            echo "$unformatted"
-            exit 1
-          fi
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test with race detector
-        run: go test -race -count=1 ./...
+      - name: Run checks
+        run: make check
 
   build:
     name: Cross-platform Build
@@ -70,4 +58,4 @@ jobs:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-        run: go build -trimpath -o /dev/null ./cmd/immich-google-photos-import
+        run: make build OUTPUT=/dev/null

@@ -131,13 +131,14 @@ immich-google-photos-import --state-file import-state.json ~/Downloads/google-ta
 ## Development & Releases
 
 ```bash
-go vet ./...
-go test -v -race ./...
+make check   # gofmt check, go vet, and go test -race
+make build   # build ./immich-google-photos-import locally
 ```
 
-To publish a new GitHub Release with prebuilt cross-platform binaries and SHA-256 checksums, push a `v*` tag:
+To publish a new GitHub Release with prebuilt cross-platform binaries and SHA-256 checksums:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+make release VERSION=v0.1.0
 ```
+
+(Or manually: `git tag v0.1.0 && git push origin v0.1.0`.)
