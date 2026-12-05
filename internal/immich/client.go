@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -21,6 +22,8 @@ import (
 const (
 	bulkCheckBatchSize = 500
 	albumAddBatchSize  = 500
+	defaultTimeout     = 5 * time.Minute
+	maxJSONTimeout     = 2 * time.Minute
 )
 
 // ClientOptions configures the Immich HTTP API client.
@@ -37,6 +40,7 @@ type ClientOptions struct {
 type Client struct {
 	baseURL          string
 	apiKey           string
+	timeout          time.Duration
 	retries          int
 	httpClient       *http.Client
 	useLegacyArchive atomic.Bool
@@ -68,10 +72,11 @@ type BulkCheckItem struct {
 
 // BulkCheckResult is a single result from POST /api/assets/bulk-upload-check.
 type BulkCheckResult struct {
-	ID      string `json:"id"`
-	AssetID string `json:"assetId"`
-	Action  string `json:"action"` // "accept" or "reject"
-	Reason  string `json:"reason"` // e.g. "duplicate", "unsupported-format"
+	ID        string `json:"id"`
+	AssetID   string `json:"assetId"`
+	Action    string `json:"action"`    // "accept" or "reject"
+	Reason    string `json:"reason"`    // e.g. "duplicate", "unsupported-format"
+	IsTrashed bool   `json:"isTrashed"` // true if duplicate exists in Immich trash
 }
 
 // UploadAssetRequest carries metadata for POST /api/assets.
@@ -107,6 +112,7 @@ type UpdateAssetRequest struct {
 	Latitude         *float64 `json:"latitude,omitempty"`
 	Longitude        *float64 `json:"longitude,omitempty"`
 	IsFavorite       *bool    `json:"isFavorite,omitempty"`
+	LivePhotoVideoID *string  `json:"livePhotoVideoId,omitempty"`
 	IsArchived       *bool    `json:"-"` // translated to visibility="archive" or legacy isArchived
 }
 
@@ -115,7 +121,15 @@ type Album struct {
 	ID          string `json:"id"`
 	AlbumName   string `json:"albumName"`
 	Description string `json:"description"`
+	OwnerID     string `json:"ownerId"`
 	AssetCount  int    `json:"assetCount"`
+}
+
+// AlbumAssetResult represents a per-asset result from PUT /api/albums/{id}/assets.
+type AlbumAssetResult struct {
+	ID      string `json:"id"`
+	Success bool   `json:"success"`
+	Error   string `json:"error"`
 }
 
 // Stack represents an Immich asset stack.
@@ -141,6 +155,16 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("immich %s %s failed with status %d", e.Method, e.Endpoint, e.StatusCode)
 	}
 	return fmt.Sprintf("immich %s %s failed with status %d: %s", e.Method, e.Endpoint, e.StatusCode, body)
+}
+
+// RedirectError is returned when the Immich server responds with an HTTP redirect.
+type RedirectError struct {
+	StatusCode int
+	Location   string
+}
+
+func (e *RedirectError) Error() string {
+	return fmt.Sprintf("server redirected (%d) to %q; pass the final Immich URL directly via --url / IMMICH_URL", e.StatusCode, e.Location)
 }
 
 // NormalizeBaseURL normalizes an Immich server URL to end with "/api".
@@ -181,7 +205,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = 5 * time.Minute
+		timeout = defaultTimeout
 	}
 	retries := opts.Retries
 	if retries < 0 {
@@ -190,41 +214,78 @@ func NewClient(opts ClientOptions) (*Client, error) {
 
 	hc := opts.HTTPClient
 	if hc == nil {
+		dialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
 		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DialContext = dialer.DialContext
+		transport.TLSHandshakeTimeout = 15 * time.Second
+		// ResponseHeaderTimeout bounds waiting for Immich to respond AFTER the request body finishes,
+		// without cutting off long-running large video uploads.
+		transport.ResponseHeaderTimeout = timeout
 		transport.MaxIdleConnsPerHost = 32
 		if opts.Insecure {
 			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
 		}
 		hc = &http.Client{
-			Timeout:   timeout,
+			// Intentionally no total Client.Timeout so multi-GB video uploads on slow links are not killed mid-stream.
 			Transport: transport,
+			// Refuse redirects so custom headers like x-api-key are never forwarded to another host
+			// and streaming POST /assets uploads do not break on 301/302/307/308.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				status := 0
+				if req.Response != nil {
+					status = req.Response.StatusCode
+				}
+				return &RedirectError{
+					StatusCode: status,
+					Location:   req.URL.String(),
+				}
+			},
 		}
 	}
 
 	return &Client{
 		baseURL:    baseURL,
 		apiKey:     strings.TrimSpace(opts.APIKey),
+		timeout:    timeout,
 		retries:    retries,
 		httpClient: hc,
 	}, nil
 }
 
+// BaseURL returns the normalized Immich API base URL.
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
+// SetServerVersion configures version-specific API behavior (such as visibility vs legacy isArchived).
+func (c *Client) SetServerVersion(v ServerVersion) {
+	// Immich introduced AssetVisibility ("visibility": "archive") in v1.133.0.
+	if v.Major > 0 && (v.Major < 1 || (v.Major == 1 && v.Minor < 133)) {
+		c.useLegacyArchive.Store(true)
+	} else if v.Major >= 1 {
+		c.useLegacyArchive.Store(false)
+	}
+}
+
 // Ping verifies basic connectivity to the Immich server.
 func (c *Client) Ping(ctx context.Context) error {
-	return c.doJSON(ctx, http.MethodGet, "/server/ping", nil, nil)
+	return c.doJSON(ctx, http.MethodGet, "/server/ping", nil, nil, true)
 }
 
 // ServerVersion fetches the server version from Immich.
 func (c *Client) ServerVersion(ctx context.Context) (ServerVersion, error) {
 	var v ServerVersion
-	err := c.doJSON(ctx, http.MethodGet, "/server/version", nil, &v)
+	err := c.doJSON(ctx, http.MethodGet, "/server/version", nil, &v, true)
 	return v, err
 }
 
 // ValidateAuth verifies the API key and returns the authenticated user info.
 func (c *Client) ValidateAuth(ctx context.Context) (UserInfo, error) {
 	var u UserInfo
-	err := c.doJSON(ctx, http.MethodGet, "/users/me", nil, &u)
+	err := c.doJSON(ctx, http.MethodGet, "/users/me", nil, &u, true)
 	return u, err
 }
 
@@ -243,7 +304,7 @@ func (c *Client) BulkUploadCheck(ctx context.Context, items []BulkCheckItem) (ma
 		var resp struct {
 			Results []BulkCheckResult `json:"results"`
 		}
-		if err := c.doJSON(ctx, http.MethodPost, "/assets/bulk-upload-check", payload, &resp); err != nil {
+		if err := c.doJSON(ctx, http.MethodPost, "/assets/bulk-upload-check", payload, &resp, true); err != nil {
 			return nil, err
 		}
 		for _, r := range resp.Results {
@@ -262,7 +323,7 @@ func (c *Client) UploadAsset(ctx context.Context, req UploadAssetRequest, openDa
 	err := c.withRetry(ctx, func() error {
 		r, attemptErr := c.uploadAssetOnce(ctx, req, openData, useLegacy)
 		if attemptErr != nil {
-			// Fallback if an older Immich server rejects the newer "visibility" field with 400.
+			// Defense-in-depth fallback if an older Immich server rejects "visibility" with 400.
 			var apiErr *APIError
 			if req.IsArchived && !useLegacy && errors.As(attemptErr, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(apiErr.Body), "visibility") {
 				c.useLegacyArchive.Store(true)
@@ -291,6 +352,44 @@ func (c *Client) uploadAssetOnce(ctx context.Context, req UploadAssetRequest, op
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	contentType := mw.FormDataContentType()
+
+	// Watchdog aborts stalled body transfers if zero bytes make progress for c.timeout,
+	// while permitting arbitrarily large videos to stream as long as bytes keep moving.
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+
+	var lastProgress atomic.Int64
+	lastProgress.Store(time.Now().UnixNano())
+	uploadDone := make(chan struct{})
+	defer close(uploadDone)
+
+	if c.timeout > 0 {
+		go func() {
+			checkEvery := c.timeout / 4
+			if checkEvery < 50*time.Millisecond {
+				checkEvery = 50 * time.Millisecond
+			}
+			if checkEvery > 5*time.Second {
+				checkEvery = 5 * time.Second
+			}
+			ticker := time.NewTicker(checkEvery)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-uploadDone:
+					return
+				case <-reqCtx.Done():
+					return
+				case now := <-ticker.C:
+					if time.Duration(now.UnixNano()-lastProgress.Load()) > c.timeout {
+						_ = pw.CloseWithError(errUploadIdleTimeout)
+						cancelReq()
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	go func() {
 		defer dataRC.Close()
@@ -334,7 +433,7 @@ func (c *Client) uploadAssetOnce(ctx context.Context, req UploadAssetRequest, op
 			}
 
 			partHeader := make(textproto.MIMEHeader)
-			partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="assetData"; filename=%q`, escapeQuotes(req.Filename)))
+			partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="assetData"; filename="%s"`, sanitizeMIMEFilename(req.Filename)))
 			ct := req.ContentType
 			if ct == "" {
 				ct = "application/octet-stream"
@@ -345,7 +444,8 @@ func (c *Client) uploadAssetOnce(ctx context.Context, req UploadAssetRequest, op
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(part, dataRC); err != nil {
+			tw := &progressWriter{dst: part, lastProgress: &lastProgress}
+			if _, err := io.Copy(tw, dataRC); err != nil {
 				return err
 			}
 			return mw.Close()
@@ -353,7 +453,7 @@ func (c *Client) uploadAssetOnce(ctx context.Context, req UploadAssetRequest, op
 		_ = pw.CloseWithError(writeErr)
 	}()
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/assets", pr)
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/assets", pr)
 	if err != nil {
 		_ = pr.Close()
 		return UploadAssetResponse{}, err
@@ -372,18 +472,19 @@ func (c *Client) uploadAssetOnce(ctx context.Context, req UploadAssetRequest, op
 	}
 	defer httpResp.Body.Close()
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
-	if err != nil {
-		return UploadAssetResponse{}, err
-	}
-
 	if httpResp.StatusCode != http.StatusOK && httpResp.StatusCode != http.StatusCreated {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
 		return UploadAssetResponse{}, &APIError{
 			StatusCode: httpResp.StatusCode,
 			Method:     http.MethodPost,
 			Endpoint:   "/assets",
 			Body:       string(bodyBytes),
 		}
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
+	if err != nil {
+		return UploadAssetResponse{}, err
 	}
 
 	var parsed UploadAssetResponse
@@ -413,6 +514,9 @@ func (c *Client) UpdateAsset(ctx context.Context, assetID string, req UpdateAsse
 		if req.IsFavorite != nil {
 			body["isFavorite"] = *req.IsFavorite
 		}
+		if req.LivePhotoVideoID != nil {
+			body["livePhotoVideoId"] = *req.LivePhotoVideoID
+		}
 		if req.IsArchived != nil && *req.IsArchived {
 			if legacyArchive {
 				body["isArchived"] = true
@@ -430,12 +534,12 @@ func (c *Client) UpdateAsset(ctx context.Context, assetID string, req UpdateAsse
 	}
 
 	endpoint := "/assets/" + url.PathEscape(assetID)
-	err := c.doJSON(ctx, http.MethodPut, endpoint, body, nil)
+	err := c.doJSON(ctx, http.MethodPut, endpoint, body, nil, true)
 	if err != nil {
 		var apiErr *APIError
 		if req.IsArchived != nil && *req.IsArchived && !useLegacy && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(apiErr.Body), "visibility") {
 			c.useLegacyArchive.Store(true)
-			return c.doJSON(ctx, http.MethodPut, endpoint, buildBody(true), nil)
+			return c.doJSON(ctx, http.MethodPut, endpoint, buildBody(true), nil, true)
 		}
 	}
 	return err
@@ -444,11 +548,12 @@ func (c *Client) UpdateAsset(ctx context.Context, assetID string, req UpdateAsse
 // ListAlbums fetches all albums belonging to the authenticated user.
 func (c *Client) ListAlbums(ctx context.Context) ([]Album, error) {
 	var albums []Album
-	err := c.doJSON(ctx, http.MethodGet, "/albums", nil, &albums)
+	err := c.doJSON(ctx, http.MethodGet, "/albums", nil, &albums, true)
 	return albums, err
 }
 
 // CreateAlbum creates a new album with an optional description and initial asset IDs.
+// POST /albums is not retried automatically to avoid creating duplicate albums on ambiguous errors.
 func (c *Client) CreateAlbum(ctx context.Context, name, description string, assetIDs []string) (Album, error) {
 	initial := assetIDs
 	var remainder []string
@@ -468,7 +573,7 @@ func (c *Client) CreateAlbum(ctx context.Context, name, description string, asse
 	}
 
 	var album Album
-	if err := c.doJSON(ctx, http.MethodPost, "/albums", payload, &album); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/albums", payload, &album, false); err != nil {
 		return Album{}, err
 	}
 
@@ -480,12 +585,14 @@ func (c *Client) CreateAlbum(ctx context.Context, name, description string, asse
 	return album, nil
 }
 
-// AddAssetsToAlbum adds asset IDs to an existing album in safe batches.
+// AddAssetsToAlbum adds asset IDs to an existing album in safe batches and checks per-asset results.
 func (c *Client) AddAssetsToAlbum(ctx context.Context, albumID string, assetIDs []string) error {
 	if len(assetIDs) == 0 {
 		return nil
 	}
 	endpoint := "/albums/" + url.PathEscape(albumID) + "/assets"
+	var itemErrs []string
+
 	for start := 0; start < len(assetIDs); start += albumAddBatchSize {
 		end := start + albumAddBatchSize
 		if end > len(assetIDs) {
@@ -494,14 +601,35 @@ func (c *Client) AddAssetsToAlbum(ctx context.Context, albumID string, assetIDs 
 		payload := struct {
 			IDs []string `json:"ids"`
 		}{IDs: assetIDs[start:end]}
-		if err := c.doJSON(ctx, http.MethodPut, endpoint, payload, nil); err != nil {
+
+		var results []AlbumAssetResult
+		if err := c.doJSON(ctx, http.MethodPut, endpoint, payload, &results, true); err != nil {
 			return err
 		}
+		for _, r := range results {
+			if !r.Success && !strings.EqualFold(r.Error, "duplicate") {
+				errMsg := r.Error
+				if errMsg == "" {
+					errMsg = "unknown error"
+				}
+				itemErrs = append(itemErrs, fmt.Sprintf("%s (%s)", r.ID, errMsg))
+			}
+		}
+	}
+	if len(itemErrs) > 0 {
+		sample := itemErrs
+		suffix := ""
+		if len(sample) > 5 {
+			suffix = fmt.Sprintf(" (+%d more)", len(sample)-5)
+			sample = sample[:5]
+		}
+		return fmt.Errorf("failed to add %d asset(s) to album %s: %s%s", len(itemErrs), albumID, strings.Join(sample, ", "), suffix)
 	}
 	return nil
 }
 
 // CreateStack groups assetIDs into an Immich stack where assetIDs[0] is the primary asset.
+// POST /stacks is not retried automatically to avoid duplicate stack mutations.
 func (c *Client) CreateStack(ctx context.Context, assetIDs []string) (Stack, error) {
 	if len(assetIDs) < 2 {
 		return Stack{}, fmt.Errorf("stack requires at least 2 assets")
@@ -510,11 +638,11 @@ func (c *Client) CreateStack(ctx context.Context, assetIDs []string) (Stack, err
 		AssetIDs []string `json:"assetIds"`
 	}{AssetIDs: assetIDs}
 	var st Stack
-	err := c.doJSON(ctx, http.MethodPost, "/stacks", payload, &st)
+	err := c.doJSON(ctx, http.MethodPost, "/stacks", payload, &st, false)
 	return st, err
 }
 
-func (c *Client) doJSON(ctx context.Context, method, endpoint string, reqBody any, respOut any) error {
+func (c *Client) doJSON(ctx context.Context, method, endpoint string, reqBody any, respOut any, retryable bool) error {
 	var encoded []byte
 	if reqBody != nil {
 		var err error
@@ -524,12 +652,20 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, reqBody an
 		}
 	}
 
-	return c.withRetry(ctx, func() error {
+	jsonTimeout := c.timeout
+	if jsonTimeout <= 0 || jsonTimeout > maxJSONTimeout {
+		jsonTimeout = maxJSONTimeout
+	}
+
+	attempt := func() error {
+		reqCtx, cancel := context.WithTimeout(ctx, jsonTimeout)
+		defer cancel()
+
 		var bodyReader io.Reader
 		if encoded != nil {
 			bodyReader = bytes.NewReader(encoded)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+endpoint, bodyReader)
+		req, err := http.NewRequestWithContext(reqCtx, method, c.baseURL+endpoint, bodyReader)
 		if err != nil {
 			return err
 		}
@@ -545,12 +681,8 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, reqBody an
 		}
 		defer resp.Body.Close()
 
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		if err != nil {
-			return err
-		}
-
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			return &APIError{
 				StatusCode: resp.StatusCode,
 				Method:     method,
@@ -559,13 +691,21 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint string, reqBody an
 			}
 		}
 
-		if respOut != nil && len(raw) > 0 {
-			if err := json.Unmarshal(raw, respOut); err != nil {
+		if respOut != nil {
+			dec := json.NewDecoder(resp.Body)
+			if err := dec.Decode(respOut); err != nil && !errors.Is(err, io.EOF) {
 				return fmt.Errorf("decode response from %s %s: %w", method, endpoint, err)
 			}
+		} else {
+			_, _ = io.Copy(io.Discard, resp.Body)
 		}
 		return nil
-	})
+	}
+
+	if !retryable {
+		return attempt()
+	}
+	return c.withRetry(ctx, attempt)
 }
 
 func (c *Client) withRetry(ctx context.Context, fn func() error) error {
@@ -579,7 +719,7 @@ func (c *Client) withRetry(ctx context.Context, fn func() error) error {
 			return nil
 		}
 		lastErr = err
-		if !isRetryable(err) || attempt == c.retries {
+		if !isRetryable(ctx, err) || attempt == c.retries {
 			return err
 		}
 		backoff := time.Duration(1<<attempt) * 500 * time.Millisecond
@@ -595,18 +735,40 @@ func (c *Client) withRetry(ctx context.Context, fn func() error) error {
 	return lastErr
 }
 
-func isRetryable(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+func isRetryable(parentCtx context.Context, err error) bool {
+	// Never retry if the caller's context was cancelled or expired.
+	if parentCtx.Err() != nil {
+		return false
+	}
+	// Never retry redirects (user needs to fix --url).
+	var redirErr *RedirectError
+	if errors.As(err, &redirErr) {
 		return false
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= 500
 	}
-	// Network / temporary transport errors are retryable.
+	// Network errors, idle timeouts, and per-attempt deadlines are retryable.
 	return true
 }
 
-func escapeQuotes(s string) string {
-	return strings.NewReplacer("\\", "\\\\", `"`, `\"`).Replace(s)
+var errUploadIdleTimeout = errors.New("upload stalled: idle timeout exceeded")
+
+type progressWriter struct {
+	dst          io.Writer
+	lastProgress *atomic.Int64
+}
+
+func (w *progressWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.lastProgress.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// sanitizeMIMEFilename escapes quotes and backslashes and strips CR/LF for a Content-Disposition filename="...".
+func sanitizeMIMEFilename(s string) string {
+	return strings.NewReplacer("\\", "\\\\", `"`, `\"`, "\r", "", "\n", "").Replace(s)
 }

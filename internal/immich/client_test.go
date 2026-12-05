@@ -107,3 +107,108 @@ func TestClientUploadLegacyArchiveFallbackAndRetry(t *testing.T) {
 		t.Errorf("expected client to fall back to isArchived=true")
 	}
 }
+
+func TestClientRefusesRedirectsAndDoesNotLeakAPIKey(t *testing.T) {
+	var leaked atomic.Bool
+	otherHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "" {
+			leaked.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherHost.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherHost.URL+"/api/server/ping", http.StatusMovedPermanently)
+	}))
+	defer redirectSrv.Close()
+
+	client, err := NewClient(ClientOptions{
+		BaseURL: redirectSrv.URL,
+		APIKey:  "top-secret-key",
+		Retries: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = client.Ping(context.Background())
+	if err == nil {
+		t.Fatal("expected redirect error, got nil")
+	}
+	if leaked.Load() {
+		t.Fatal("x-api-key was leaked across redirect!")
+	}
+}
+
+func TestClientFilenameEscapingAndVersionSelection(t *testing.T) {
+	var gotFilename string
+	var gotLegacyArchive string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(10 << 20)
+		_, hdr, err := r.FormFile("assetData")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotFilename = hdr.Filename
+		gotLegacyArchive = r.FormValue("isArchived")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "a1", "status": "created"})
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientOptions{
+		BaseURL: srv.URL,
+		APIKey:  "k",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Proactively pick legacy isArchived for Immich < v1.133.0.
+	client.SetServerVersion(ServerVersion{Major: 1, Minor: 132, Patch: 3})
+
+	wantName := `quote"and\slash.jpg`
+	_, err = client.UploadAsset(context.Background(), UploadAssetRequest{
+		DeviceAssetID:  "id1",
+		DeviceID:       "dev",
+		Filename:       wantName,
+		ContentType:    "image/jpeg",
+		FileCreatedAt:  time.Now().UTC(),
+		FileModifiedAt: time.Now().UTC(),
+		IsArchived:     true,
+	}, func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader([]byte("x"))), nil
+	})
+	if err != nil {
+		t.Fatalf("UploadAsset: %v", err)
+	}
+	if gotFilename != wantName {
+		t.Errorf("filename = %q, want %q", gotFilename, wantName)
+	}
+	if gotLegacyArchive != "true" {
+		t.Errorf("expected proactive isArchived=true for v1.132.3, got %q", gotLegacyArchive)
+	}
+}
+
+func TestAddAssetsToAlbumChecksPerItemErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"id": "a1", "success": true},
+			{"id": "a2", "success": false, "error": "duplicate"},
+			{"id": "a3", "success": false, "error": "not_found"},
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientOptions{BaseURL: srv.URL, APIKey: "k"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.AddAssetsToAlbum(context.Background(), "alb-1", []string{"a1", "a2", "a3"})
+	if err == nil {
+		t.Fatal("expected error for not_found asset in album response")
+	}
+}
