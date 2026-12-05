@@ -3,6 +3,13 @@ set -eu
 
 REPO="matinzd/immich-google-photos-import"
 BIN="immich-google-photos-import"
+TMPDIR_WORK=""
+
+cleanup() {
+  if [ -n "$TMPDIR_WORK" ]; then
+    rm -rf "$TMPDIR_WORK"
+  fi
+}
 
 detect_os() {
   case "$(uname -s)" in
@@ -27,15 +34,15 @@ detect_arch() {
 }
 
 resolve_version() {
-  if [ -n "${VERSION:-}" ]; then
-    case "$VERSION" in
-      v*) echo "$VERSION" ;;
-      *)  echo "v${VERSION}" ;;
+  if [ -n "${IGPI_VERSION:-}" ]; then
+    case "$IGPI_VERSION" in
+      v*) echo "$IGPI_VERSION" ;;
+      *)  echo "v${IGPI_VERSION}" ;;
     esac
     return
   fi
 
-  latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  latest_url="$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
   tag="${latest_url##*/}"
   if [ -z "$tag" ] || [ "$tag" = "latest" ] || [ "$tag" = "releases" ]; then
     echo "Could not resolve latest release tag from GitHub. You can install directly with Go:" >&2
@@ -53,8 +60,8 @@ verify_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    echo "Warning: neither sha256sum nor shasum found; skipping checksum verification." >&2
-    return 0
+    echo "Error: neither sha256sum nor shasum is installed; refusing to install without checksum verification." >&2
+    exit 1
   fi
 
   if [ "$actual" != "$expected" ]; then
@@ -65,46 +72,52 @@ verify_sha256() {
   fi
 }
 
-OS="$(detect_os)"
-ARCH="$(detect_arch)"
-TAG="$(resolve_version)"
-VER="${TAG#v}"
+main() {
+  os="$(detect_os)"
+  arch="$(detect_arch)"
+  tag="$(resolve_version)"
+  ver="${tag#v}"
 
-ARCHIVE="${BIN}_${VER}_${OS}_${ARCH}.tar.gz"
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+  archive="${BIN}_${ver}_${os}_${arch}.tar.gz"
+  base_url="https://github.com/${REPO}/releases/download/${tag}"
 
-TMPDIR_WORK="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
+  TMPDIR_WORK="$(mktemp -d)"
+  trap 'cleanup' EXIT
+  trap 'cleanup; exit 130' INT
+  trap 'cleanup; exit 143' TERM
 
-echo "Downloading ${BIN} ${TAG} (${OS}/${ARCH})..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR_WORK}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMPDIR_WORK}/checksums.txt"
+  echo "Downloading ${BIN} ${tag} (${os}/${arch})..."
+  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/${archive}" -o "${TMPDIR_WORK}/${archive}"
+  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/checksums.txt" -o "${TMPDIR_WORK}/checksums.txt"
 
-EXPECTED_SHA="$(awk -v f="$ARCHIVE" '$2 == f {print $1}' "${TMPDIR_WORK}/checksums.txt")"
-if [ -z "$EXPECTED_SHA" ]; then
-  echo "Could not find checksum for ${ARCHIVE} in checksums.txt" >&2
-  exit 1
-fi
-verify_sha256 "${TMPDIR_WORK}/${ARCHIVE}" "$EXPECTED_SHA"
+  expected_sha="$(awk -v f="$archive" '$2 == f {print $1}' "${TMPDIR_WORK}/checksums.txt")"
+  if [ -z "$expected_sha" ]; then
+    echo "Could not find checksum for ${archive} in checksums.txt" >&2
+    exit 1
+  fi
+  verify_sha256 "${TMPDIR_WORK}/${archive}" "$expected_sha"
 
-tar -xzf "${TMPDIR_WORK}/${ARCHIVE}" -C "${TMPDIR_WORK}"
+  tar -xzf "${TMPDIR_WORK}/${archive}" -C "${TMPDIR_WORK}"
 
-if [ -n "${INSTALL_DIR:-}" ]; then
-  DEST="$INSTALL_DIR"
-elif [ -w "/usr/local/bin" ]; then
-  DEST="/usr/local/bin"
-else
-  DEST="${HOME}/.local/bin"
-fi
+  if [ -n "${INSTALL_DIR:-}" ]; then
+    dest="$INSTALL_DIR"
+  elif [ -w "/usr/local/bin" ]; then
+    dest="/usr/local/bin"
+  else
+    dest="${HOME}/.local/bin"
+  fi
 
-mkdir -p "$DEST"
-install -m 0755 "${TMPDIR_WORK}/${BIN}" "${DEST}/${BIN}"
+  mkdir -p "$dest"
+  install -m 0755 "${TMPDIR_WORK}/${BIN}" "${dest}/${BIN}"
 
-echo "Installed ${BIN} ${TAG} to ${DEST}/${BIN}"
-case ":${PATH}:" in
-  *":${DEST}:"*) ;;
-  *)
-    echo "Note: add ${DEST} to your PATH to run '${BIN}' directly:"
-    echo "  export PATH=\"${DEST}:\$PATH\""
-    ;;
-esac
+  echo "Installed ${BIN} ${tag} to ${dest}/${BIN}"
+  case ":${PATH}:" in
+    *":${dest}:"*) ;;
+    *)
+      echo "Note: add ${dest} to your PATH to run '${BIN}' directly:"
+      echo "  export PATH=\"${dest}:\$PATH\""
+      ;;
+  esac
+}
+
+main "$@"
