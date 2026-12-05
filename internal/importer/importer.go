@@ -19,16 +19,23 @@ import (
 	"github.com/matinzd/immich-google-photos-import/internal/takeout"
 )
 
-const inMemorySpoolLimit = 16 * 1024 * 1024 // 16 MiB
+const (
+	inMemorySpoolLimit = 16 * 1024 * 1024 // 16 MiB
+	stateFlushCount    = 500
+	stateFlushInterval = 10 * time.Second
+)
 
 // Options controls Pass 2 import execution.
 type Options struct {
 	Concurrency            int
 	DeviceID               string
+	ServerURL              string
+	UserID                 string
 	DryRun                 bool
 	NoAlbums               bool
 	NoStackEdited          bool
 	SkipPreflight          bool
+	OverrideExifDate       bool
 	UpdateExistingMetadata bool
 	StateFile              string
 	Verbose                bool
@@ -49,9 +56,11 @@ type Report struct {
 	Scan             takeout.ScanStats `json:"scan"`
 	Uploaded         int               `json:"uploaded"`
 	ServerDuplicates int               `json:"serverDuplicates"`
+	ServerTrashed    int               `json:"serverTrashed"`
 	AlreadyImported  int               `json:"alreadyImported"`
 	Unsupported      int               `json:"unsupported"`
 	MetadataUpdated  int               `json:"metadataUpdated"`
+	LivePhotosLinked int               `json:"livePhotosLinked"`
 	AlbumsCreated    int               `json:"albumsCreated"`
 	AlbumsUpdated    int               `json:"albumsUpdated"`
 	StacksCreated    int               `json:"stacksCreated"`
@@ -60,17 +69,36 @@ type Report struct {
 	DurationSeconds  float64           `json:"durationSeconds"`
 }
 
-type stateStore struct {
-	mu      sync.Mutex
-	path    string
-	entries map[string]string // sha1Hex -> immichAssetID
-	dirty   int
+type stateAsset struct {
+	AssetID        string `json:"assetId"`
+	MetadataSynced bool   `json:"metadataSynced"`
 }
 
-func loadStateStore(path string) (*stateStore, error) {
+type stateFilePayload struct {
+	Version   int                   `json:"version"`
+	ServerURL string                `json:"serverUrl,omitempty"`
+	UserID    string                `json:"userId,omitempty"`
+	Assets    map[string]stateAsset `json:"assets"`
+}
+
+type stateStore struct {
+	mu        sync.Mutex
+	saveMu    sync.Mutex
+	path      string
+	serverURL string
+	userID    string
+	entries   map[string]stateAsset
+	dirty     int
+	lastSave  time.Time
+}
+
+func loadStateStore(path, serverURL, userID string) (*stateStore, error) {
 	st := &stateStore{
-		path:    path,
-		entries: make(map[string]string),
+		path:      path,
+		serverURL: strings.TrimRight(strings.TrimSpace(serverURL), "/"),
+		userID:    strings.TrimSpace(userID),
+		entries:   make(map[string]stateAsset),
+		lastSave:  time.Now(),
 	}
 	if path == "" {
 		return st, nil
@@ -85,57 +113,130 @@ func loadStateStore(path string) (*stateStore, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return st, nil
 	}
-	if err := json.Unmarshal(raw, &st.entries); err != nil {
+
+	var payload stateFilePayload
+	if err := json.Unmarshal(raw, &payload); err == nil && payload.Version >= 1 && payload.Assets != nil {
+		if st.serverURL != "" && payload.ServerURL != "" && !strings.EqualFold(strings.TrimRight(payload.ServerURL, "/"), st.serverURL) {
+			return nil, fmt.Errorf("state file %q belongs to server %q, not %q (use a separate --state-file)", path, payload.ServerURL, st.serverURL)
+		}
+		if st.userID != "" && payload.UserID != "" && payload.UserID != st.userID {
+			return nil, fmt.Errorf("state file %q belongs to user %q, not %q (use a separate --state-file)", path, payload.UserID, st.userID)
+		}
+		st.entries = payload.Assets
+		if st.serverURL == "" {
+			st.serverURL = payload.ServerURL
+		}
+		if st.userID == "" {
+			st.userID = payload.UserID
+		}
+		return st, nil
+	}
+
+	// Backward compatibility: older flat map[sha1Hex]assetID format.
+	var legacy map[string]string
+	if err := json.Unmarshal(raw, &legacy); err != nil {
 		return nil, fmt.Errorf("parse state file %q: %w", path, err)
+	}
+	for k, id := range legacy {
+		st.entries[k] = stateAsset{AssetID: id, MetadataSynced: true}
 	}
 	return st, nil
 }
 
-func (s *stateStore) Get(sha1Hex string) (string, bool) {
+func (s *stateStore) Get(sha1Hex string) (stateAsset, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	id, ok := s.entries[sha1Hex]
-	return id, ok
+	e, ok := s.entries[sha1Hex]
+	return e, ok
 }
 
-func (s *stateStore) Set(sha1Hex, assetID string) {
+func (s *stateStore) Set(sha1Hex, assetID string, metadataSynced bool) error {
 	s.mu.Lock()
-	s.entries[sha1Hex] = assetID
+	prev := s.entries[sha1Hex]
+	s.entries[sha1Hex] = stateAsset{
+		AssetID:        assetID,
+		MetadataSynced: metadataSynced || prev.MetadataSynced,
+	}
 	s.dirty++
-	shouldFlush := s.path != "" && s.dirty >= 50
+	shouldFlush := s.path != "" && (s.dirty >= stateFlushCount || time.Since(s.lastSave) >= stateFlushInterval)
 	s.mu.Unlock()
 	if shouldFlush {
-		_ = s.Save()
+		return s.Save()
 	}
+	return nil
 }
 
 func (s *stateStore) Save() error {
 	if s.path == "" {
 		return nil
 	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.Lock()
-	snapshot := make(map[string]string, len(s.entries))
+	if s.dirty == 0 && len(s.entries) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	snapshot := make(map[string]stateAsset, len(s.entries))
 	for k, v := range s.entries {
 		snapshot[k] = v
 	}
+	serverURL := s.serverURL
+	userID := s.userID
 	s.dirty = 0
+	s.lastSave = time.Now()
 	s.mu.Unlock()
 
-	encoded, err := json.MarshalIndent(snapshot, "", "  ")
+	payload := stateFilePayload{
+		Version:   1,
+		ServerURL: serverURL,
+		UserID:    userID,
+		Assets:    snapshot,
+	}
+	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}
+
 	dir := filepath.Dir(s.path)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, encoded, 0o600); err != nil {
+
+	tmp, err := os.CreateTemp(dir, ".immich-state-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp state file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanupTmp()
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if _, err := tmp.Write(encoded); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // spooledBlob holds an entry read from a sequential .tgz stream in memory (if small)
@@ -155,7 +256,6 @@ func spoolReader(r io.Reader, sizeHint int64) (*spooledBlob, error) {
 		return &spooledBlob{mem: w.Bytes()}, nil
 	}
 
-	// Read up to limit+1 bytes to decide between memory and temp file when sizeHint is large/unknown.
 	var memBuf bytes.Buffer
 	n, err := io.Copy(&memBuf, io.LimitReader(r, inMemorySpoolLimit+1))
 	if err != nil {
@@ -215,6 +315,10 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 	if opts.DeviceID == "" {
 		opts.DeviceID = "google-photos-takeout"
 	}
+	serverURL := opts.ServerURL
+	if serverURL == "" && client != nil {
+		serverURL = client.BaseURL()
+	}
 	logf := opts.Log
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -225,26 +329,32 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 		Scan:   plan.Stats,
 	}
 
-	state, err := loadStateStore(opts.StateFile)
+	// Propagate any non-fatal Pass 1 scan errors into the final report.
+	for _, se := range plan.ScanErrors {
+		report.Failures = append(report.Failures, FailureRecord{
+			Stage:  "scan",
+			Target: fmt.Sprintf("%s:%s", filepath.Base(se.SourcePath), se.EntryPath),
+			Error:  se.Error,
+		})
+		report.Failed++
+	}
+
+	state, err := loadStateStore(opts.StateFile, serverURL, opts.UserID)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if !opts.DryRun {
-			_ = state.Save()
-		}
-	}()
 
 	srcByID := make(map[int]archive.Source, len(sources))
 	for _, s := range sources {
 		srcByID[s.ID()] = s
 	}
 
-	// Track resolved Immich asset IDs by SHA-1 hex across all stages.
 	var (
 		idMu             sync.RWMutex
 		assetIDBySHA1    = make(map[string]string, len(plan.Assets))
 		failMu           sync.Mutex
+		linkMu           sync.Mutex
+		pendingLiveLinks []string // photoSHA1s uploaded before their companion video had an Immich ID
 		existingToUpdate []*takeout.UniqueAsset
 		pendingAssets    []*takeout.UniqueAsset
 	)
@@ -260,12 +370,22 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 		failMu.Unlock()
 	}
 
-	setAssetID := func(sha1Hex, assetID string) {
+	defer func() {
+		if !opts.DryRun {
+			if saveErr := state.Save(); saveErr != nil {
+				recordFailure("state", opts.StateFile, saveErr)
+			}
+		}
+	}()
+
+	setAssetID := func(sha1Hex, assetID string, metadataSynced bool) {
 		idMu.Lock()
 		assetIDBySHA1[sha1Hex] = assetID
 		idMu.Unlock()
 		if !opts.DryRun {
-			state.Set(sha1Hex, assetID)
+			if saveErr := state.Set(sha1Hex, assetID, metadataSynced); saveErr != nil {
+				recordFailure("state", opts.StateFile, saveErr)
+			}
 		}
 	}
 
@@ -279,10 +399,10 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 	// Step 1: Check local state file and optional Immich preflight bulk-upload-check.
 	var toPreflight []*takeout.UniqueAsset
 	for _, asset := range plan.Assets {
-		if existingID, ok := state.Get(asset.SHA1Hex); ok && existingID != "" {
-			assetIDBySHA1[asset.SHA1Hex] = existingID
+		if stEntry, ok := state.Get(asset.SHA1Hex); ok && stEntry.AssetID != "" {
+			assetIDBySHA1[asset.SHA1Hex] = stEntry.AssetID
 			report.AlreadyImported++
-			if opts.UpdateExistingMetadata {
+			if opts.UpdateExistingMetadata || (!stEntry.MetadataSynced && asset.MatchedSidecar) {
 				existingToUpdate = append(existingToUpdate, asset)
 			}
 			continue
@@ -312,15 +432,24 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 						logf("skipping unsupported format: %s", a.Filename)
 					}
 					continue
-				default:
-					// Duplicate already exists on server.
-					report.ServerDuplicates++
-					if res.AssetID != "" {
-						setAssetID(a.SHA1Hex, res.AssetID)
+				case "duplicate":
+					if res.IsTrashed {
+						report.ServerTrashed++
+						logf("warning: %s already exists in Immich Trash (assetId=%s); skipping album assignment", a.Filename, res.AssetID)
+						continue
 					}
-					if opts.UpdateExistingMetadata && res.AssetID != "" {
+					if res.AssetID == "" {
+						recordFailure("preflight", a.Filename, fmt.Errorf("server rejected as duplicate without returning assetId"))
+						continue
+					}
+					report.ServerDuplicates++
+					setAssetID(a.SHA1Hex, res.AssetID, !opts.UpdateExistingMetadata)
+					if opts.UpdateExistingMetadata {
 						existingToUpdate = append(existingToUpdate, a)
 					}
+					continue
+				default:
+					recordFailure("preflight", a.Filename, fmt.Errorf("server rejected asset (reason=%q)", res.Reason))
 					continue
 				}
 			}
@@ -339,7 +468,6 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 		return nil, fmt.Errorf("immich client is required when not in dry-run mode")
 	}
 
-	// Progress tracking for uploads.
 	totalUploads := len(pendingAssets)
 	var doneUploads atomic.Int64
 	var uploadedCount atomic.Int64
@@ -373,6 +501,10 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 		resp, err := client.UploadAsset(ctx, req, openData)
 		done := int(doneUploads.Add(1))
 		if err != nil {
+			// Do not pollute failure list with in-flight cancellations caused by Ctrl-C.
+			if ctx.Err() != nil {
+				return
+			}
 			recordFailure("upload", asset.Filename, err)
 			if opts.Progress != nil {
 				opts.Progress(done, totalUploads, asset.Filename, "failed")
@@ -380,7 +512,6 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 			return
 		}
 
-		setAssetID(asset.SHA1Hex, resp.ID)
 		status := "uploaded"
 		if resp.IsDuplicate() {
 			dupCount.Add(1)
@@ -389,16 +520,34 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 			uploadedCount.Add(1)
 		}
 
-		// Sync sidecar metadata (description, GPS, exact photoTakenTime) via PUT /api/assets/{id}.
+		// If this Live Photo still uploaded before its companion video (e.g. in a .tgz stream),
+		// queue it for post-upload linking via PUT /api/assets/{id} {livePhotoVideoId}.
+		if asset.LivePhotoVideoSHA1 != "" && liveVidID == "" {
+			linkMu.Lock()
+			pendingLiveLinks = append(pendingLiveLinks, asset.SHA1Hex)
+			linkMu.Unlock()
+		}
+
+		// Sync sidecar metadata (description, GPS, optional EXIF date override) via PUT /api/assets/{id}.
 		shouldUpdateMeta := !resp.IsDuplicate() || opts.UpdateExistingMetadata
+		metaSynced := true
 		if shouldUpdateMeta && asset.MatchedSidecar {
-			if updReq, needed := buildMetadataUpdate(asset, resp.IsDuplicate()); needed {
+			if updReq, needed := buildMetadataUpdate(asset, resp.IsDuplicate(), opts.OverrideExifDate); needed {
+				// Record asset ID before metadata update (with metadataSynced=false) so a crash doesn't re-upload,
+				// then mark metadataSynced=true once PUT succeeds.
+				setAssetID(asset.SHA1Hex, resp.ID, false)
 				if err := client.UpdateAsset(ctx, resp.ID, updReq); err != nil {
-					recordFailure("metadata", asset.Filename, err)
+					metaSynced = false
+					if ctx.Err() == nil {
+						recordFailure("metadata", asset.Filename, err)
+					}
 				} else {
 					metaUpdatedCount.Add(1)
 				}
 			}
+		}
+		if metaSynced {
+			setAssetID(asset.SHA1Hex, resp.ID, true)
 		}
 
 		if opts.Progress != nil {
@@ -406,12 +555,11 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 		}
 	}
 
-	// Step 2: Partition pending assets so Live Photo videos always upload before their still images,
-	// while .tgz archives are each streamed only ONCE.
+	// Step 2: Partition pending assets between random-access sources (.zip/dir) and sequential (.tgz) sources.
 	var (
 		randomAccessVideos []*takeout.UniqueAsset
 		randomAccessOther  []*takeout.UniqueAsset
-		tgzBySource        = make(map[int]map[int]*takeout.UniqueAsset) // sourceID -> entryIndex -> asset
+		tgzBySource        = make(map[int]map[int]*takeout.UniqueAsset)
 	)
 
 	for _, asset := range pendingAssets {
@@ -472,18 +620,7 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 	// 2a. Upload Live Photo companion videos from random-access sources first.
 	runRandomAccessBatch(randomAccessVideos)
 
-	// 2b. Stream each .tgz source once, handing spooled entries to a bounded concurrent worker pool.
-	type deferredLivePhoto struct {
-		asset *takeout.UniqueAsset
-		blob  *spooledBlob
-	}
-	var deferred []*deferredLivePhoto
-	defer func() {
-		for _, d := range deferred {
-			d.blob.Cleanup()
-		}
-	}()
-
+	// 2b. Stream each .tgz source once with strictly bounded in-flight spooling (no parked blobs!).
 	if len(tgzBySource) > 0 && ctx.Err() == nil {
 		type tgzJob struct {
 			asset *takeout.UniqueAsset
@@ -515,27 +652,21 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 				continue
 			}
 			wantedIdx := make(map[int]bool, len(wantedMap))
+			seenIdx := make(map[int]bool, len(wantedMap))
 			for idx := range wantedMap {
 				wantedIdx[idx] = true
 			}
 
 			walkErr := tgzSrc.WalkSelected(ctx, wantedIdx, func(entry archive.Entry, r io.Reader) error {
+				seenIdx[entry.EntryIndex] = true
 				asset := wantedMap[entry.EntryIndex]
 				blob, err := spoolReader(r, entry.Size)
 				if err != nil {
-					recordFailure("read", asset.Filename, err)
+					if ctx.Err() == nil {
+						recordFailure("read", asset.Filename, err)
+					}
 					return nil
 				}
-
-				// If this is a Live Photo still image whose companion video isn't uploaded yet,
-				// park its spooled blob until all .tgz streams finish uploading companion videos.
-				if asset.LivePhotoVideoSHA1 != "" {
-					if _, ready := getAssetID(asset.LivePhotoVideoSHA1); !ready {
-						deferred = append(deferred, &deferredLivePhoto{asset: asset, blob: blob})
-						return nil
-					}
-				}
-
 				select {
 				case jobs <- tgzJob{asset: asset, blob: blob}:
 					return nil
@@ -544,52 +675,55 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 					return ctx.Err()
 				}
 			})
-			if walkErr != nil && !errors.Is(walkErr, context.Canceled) {
+			if walkErr != nil && ctx.Err() == nil {
 				recordFailure("archive", src.Path(), walkErr)
+				for idx, asset := range wantedMap {
+					if !seenIdx[idx] {
+						recordFailure("upload", asset.Filename, fmt.Errorf("not reached due to archive error in %s: %w", filepath.Base(src.Path()), walkErr))
+					}
+				}
 			}
 		}
 
 		close(jobs)
 		wg.Wait()
-
-		// Upload any deferred Live Photo stills from .tgz now that all companion videos are uploaded.
-		if len(deferred) > 0 && ctx.Err() == nil {
-			defJobs := make(chan *deferredLivePhoto)
-			var defWG sync.WaitGroup
-			workers := opts.Concurrency
-			if workers > len(deferred) {
-				workers = len(deferred)
-			}
-			for range workers {
-				defWG.Add(1)
-				go func() {
-					defer defWG.Done()
-					for d := range defJobs {
-						uploadOne(d.asset, d.blob.Open)
-						d.blob.Cleanup()
-					}
-				}()
-			}
-			for _, d := range deferred {
-				if ctx.Err() != nil {
-					break
-				}
-				defJobs <- d
-			}
-			close(defJobs)
-			defWG.Wait()
-		}
 	}
 
-	// 2c. Upload remaining random-access assets (including Live Photo stills now that all videos are uploaded).
+	// 2c. Upload remaining random-access assets (now all .zip and .tgz Live Photo videos are uploaded).
 	runRandomAccessBatch(randomAccessOther)
 
 	report.Uploaded = int(uploadedCount.Load())
 	report.ServerDuplicates += int(dupCount.Load())
 	report.MetadataUpdated = int(metaUpdatedCount.Load())
 
-	// Step 3: Optionally update metadata for assets that already existed on Immich.
-	if opts.UpdateExistingMetadata && len(existingToUpdate) > 0 && ctx.Err() == nil {
+	// Step 3a: Link any Live Photo stills that were uploaded before their companion video (via PUT /api/assets/{id}).
+	if len(pendingLiveLinks) > 0 && ctx.Err() == nil {
+		for _, photoSHA := range pendingLiveLinks {
+			if ctx.Err() != nil {
+				break
+			}
+			asset := plan.BySHA1[photoSHA]
+			if asset == nil || asset.LivePhotoVideoSHA1 == "" {
+				continue
+			}
+			photoID, okP := getAssetID(photoSHA)
+			videoID, okV := getAssetID(asset.LivePhotoVideoSHA1)
+			if !okP || !okV || photoID == "" || videoID == "" {
+				continue
+			}
+			vid := videoID
+			if err := client.UpdateAsset(ctx, photoID, immich.UpdateAssetRequest{LivePhotoVideoID: &vid}); err != nil {
+				if ctx.Err() == nil {
+					recordFailure("live-photo", asset.Filename, err)
+				}
+			} else {
+				report.LivePhotosLinked++
+			}
+		}
+	}
+
+	// Step 3b: Update metadata for existing assets (when --update-existing-metadata or retrying an interrupted metadata PUT).
+	if len(existingToUpdate) > 0 && ctx.Err() == nil {
 		for _, asset := range existingToUpdate {
 			if ctx.Err() != nil {
 				break
@@ -598,24 +732,34 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 			if !ok || !asset.MatchedSidecar {
 				continue
 			}
-			if updReq, needed := buildMetadataUpdate(asset, true); needed {
+			if updReq, needed := buildMetadataUpdate(asset, opts.UpdateExistingMetadata, opts.OverrideExifDate); needed {
 				if err := client.UpdateAsset(ctx, assetID, updReq); err != nil {
-					recordFailure("metadata", asset.Filename, err)
+					if ctx.Err() == nil {
+						recordFailure("metadata", asset.Filename, err)
+					}
 				} else {
 					report.MetadataUpdated++
+					setAssetID(asset.SHA1Hex, assetID, true)
 				}
+			} else {
+				setAssetID(asset.SHA1Hex, assetID, true)
 			}
 		}
 	}
 
-	// Step 4: Create / update Immich albums.
+	// Step 4: Create / update Immich albums (matching only the authenticated user's own albums).
 	if !opts.NoAlbums && len(plan.Albums) > 0 && ctx.Err() == nil {
 		existingAlbums, err := client.ListAlbums(ctx)
 		if err != nil {
-			recordFailure("albums", "list-albums", err)
+			if ctx.Err() == nil {
+				recordFailure("albums", "list-albums", err)
+			}
 		} else {
 			albumByName := make(map[string]immich.Album, len(existingAlbums))
 			for _, al := range existingAlbums {
+				if opts.UserID != "" && al.OwnerID != "" && al.OwnerID != opts.UserID {
+					continue
+				}
 				albumByName[al.AlbumName] = al
 			}
 			for _, albumPlan := range plan.Albums {
@@ -636,14 +780,18 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 
 				if existing, ok := albumByName[albumPlan.Name]; ok {
 					if err := client.AddAssetsToAlbum(ctx, existing.ID, assetIDs); err != nil {
-						recordFailure("album", albumPlan.Name, err)
+						if ctx.Err() == nil {
+							recordFailure("album", albumPlan.Name, err)
+						}
 					} else {
 						report.AlbumsUpdated++
 					}
 				} else {
 					created, err := client.CreateAlbum(ctx, albumPlan.Name, albumPlan.Description, assetIDs)
 					if err != nil {
-						recordFailure("album", albumPlan.Name, err)
+						if ctx.Err() == nil {
+							recordFailure("album", albumPlan.Name, err)
+						}
 					} else {
 						albumByName[created.AlbumName] = created
 						report.AlbumsCreated++
@@ -671,7 +819,9 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 				continue
 			}
 			if _, err := client.CreateStack(ctx, ids); err != nil {
-				recordFailure("stack", strings.Join(ids, ","), err)
+				if ctx.Err() == nil {
+					recordFailure("stack", strings.Join(ids, ","), err)
+				}
 			} else {
 				report.StacksCreated++
 			}
@@ -682,7 +832,7 @@ func Run(ctx context.Context, client *immich.Client, sources []archive.Source, p
 	return report, nil
 }
 
-func buildMetadataUpdate(asset *takeout.UniqueAsset, includeFlags bool) (immich.UpdateAssetRequest, bool) {
+func buildMetadataUpdate(asset *takeout.UniqueAsset, includeFlags bool, overrideExifDate bool) (immich.UpdateAssetRequest, bool) {
 	var req immich.UpdateAssetRequest
 	needed := false
 
@@ -698,7 +848,7 @@ func buildMetadataUpdate(asset *takeout.UniqueAsset, includeFlags bool) (immich.
 		req.Longitude = &lon
 		needed = true
 	}
-	if asset.HasSidecarTime {
+	if overrideExifDate && asset.HasSidecarTime {
 		dt := asset.TakenAt.UTC().Format(time.RFC3339)
 		req.DateTimeOriginal = &dt
 		needed = true

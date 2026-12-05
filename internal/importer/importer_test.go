@@ -143,7 +143,12 @@ func (m *mockImmichServer) handler() http.Handler {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			m.mu.Lock()
 			m.mutationRequests++
-			m.updatedMetaByID[id] = body
+			if m.updatedMetaByID[id] == nil {
+				m.updatedMetaByID[id] = make(map[string]any)
+			}
+			for k, v := range body {
+				m.updatedMetaByID[id][k] = v
+			}
 			m.mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
@@ -156,6 +161,7 @@ func (m *mockImmichServer) handler() http.Handler {
 					"id":          al.ID,
 					"albumName":   al.Name,
 					"description": al.Description,
+					"ownerId":     "u1",
 					"assetCount":  len(al.AssetIDs),
 				})
 			}
@@ -181,7 +187,7 @@ func (m *mockImmichServer) handler() http.Handler {
 			}
 			m.mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "albumName": req.AlbumName})
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "albumName": req.AlbumName, "ownerId": "u1"})
 
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/albums/") && strings.HasSuffix(r.URL.Path, "/assets"):
 			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/albums/"), "/assets")
@@ -191,12 +197,16 @@ func (m *mockImmichServer) handler() http.Handler {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			m.mu.Lock()
 			m.mutationRequests++
+			results := make([]map[string]any, 0, len(req.IDs))
 			if al, ok := m.albums[id]; ok {
 				al.AssetIDs = append(al.AssetIDs, req.IDs...)
+				for _, aid := range req.IDs {
+					results = append(results, map[string]any{"id": aid, "success": true})
+				}
 			}
 			m.mu.Unlock()
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode([]any{})
+			_ = json.NewEncoder(w).Encode(results)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/stacks":
 			var req struct {
@@ -315,7 +325,8 @@ func TestEndToEndMultiPartZipAndTgzImport(t *testing.T) {
 		t.Errorf("expected 1 stack created, got %d", report.StacksCreated)
 	}
 
-	// Verify Live Photo linkage: live.HEIC must carry live.MP4's Immich ID!
+	// Verify Live Photo linkage: live.HEIC must carry live.MP4's Immich ID either on upload
+	// or via post-upload PUT /api/assets/{id} {livePhotoVideoId} (streaming without parked blobs).
 	var liveVidID, liveImgID, mountainOrigID, mountainEditedID string
 	for id, rec := range mock.uploadedByID {
 		switch rec.Filename {
@@ -332,11 +343,15 @@ func TestEndToEndMultiPartZipAndTgzImport(t *testing.T) {
 	if liveVidID == "" || liveImgID == "" {
 		t.Fatalf("missing uploaded live photo assets: %+v", mock.uploadedByID)
 	}
-	if mock.uploadedByID[liveImgID].LivePhotoVideoID != liveVidID {
-		t.Errorf("live.HEIC livePhotoVideoId = %q, want %q", mock.uploadedByID[liveImgID].LivePhotoVideoID, liveVidID)
+	linkedOnUpload := mock.uploadedByID[liveImgID].LivePhotoVideoID == liveVidID
+	linkedViaPut := mock.updatedMetaByID[liveImgID]["livePhotoVideoId"] == liveVidID
+	if !linkedOnUpload && !linkedViaPut {
+		t.Errorf("live.HEIC was not linked to live.MP4 (%s): upload=%q put=%v",
+			liveVidID, mock.uploadedByID[liveImgID].LivePhotoVideoID, mock.updatedMetaByID[liveImgID])
 	}
 
-	// Verify mountain.jpg favorite, archive visibility, and sidecar metadata update.
+	// Verify mountain.jpg favorite, archive visibility, sidecar metadata update,
+	// and that dateTimeOriginal is NOT overwritten by default (preserving EXIF timezone).
 	mtn := mock.uploadedByID[mountainOrigID]
 	if mtn.IsFavorite != "true" || mtn.Visibility != "archive" {
 		t.Errorf("mountain.jpg flags mismatch: %+v", mtn)
@@ -344,6 +359,9 @@ func TestEndToEndMultiPartZipAndTgzImport(t *testing.T) {
 	mtnMeta := mock.updatedMetaByID[mountainOrigID]
 	if mtnMeta["description"] != "Alpine peak" || mtnMeta["latitude"] != 46.5 || mtnMeta["longitude"] != 7.9 {
 		t.Errorf("mountain.jpg updated metadata mismatch: %+v", mtnMeta)
+	}
+	if _, hasDateOverride := mtnMeta["dateTimeOriginal"]; hasDateOverride {
+		t.Errorf("mountain.jpg should NOT overwrite dateTimeOriginal when OverrideExifDate is false")
 	}
 
 	// Verify Road Trip 2023 album has BOTH mountain.jpg (newly uploaded) AND existing-server-id-99 (pre-existing)!
@@ -367,6 +385,8 @@ func TestEndToEndMultiPartZipAndTgzImport(t *testing.T) {
 	// Re-run with state file: everything should be skipped via state file (0 new uploads)!
 	report2, err := Run(context.Background(), client, sources, plan, Options{
 		Concurrency: 2,
+		ServerURL:   srv.URL + "/api",
+		UserID:      "u1",
 		StateFile:   statePath,
 	})
 	if err != nil {
@@ -374,6 +394,55 @@ func TestEndToEndMultiPartZipAndTgzImport(t *testing.T) {
 	}
 	if report2.Uploaded != 0 || report2.AlreadyImported != 5 {
 		t.Errorf("second run expected Uploaded=0, AlreadyImported=5; got %+v", report2)
+	}
+
+	// Re-run with a DIFFERENT server URL against the same state file must be refused!
+	_, err = Run(context.Background(), client, sources, plan, Options{
+		ServerURL: "https://different-immich.example.com/api",
+		UserID:    "u1",
+		StateFile: statePath,
+	})
+	if err == nil {
+		t.Fatalf("expected error when reusing state file against a different server URL")
+	}
+}
+
+func TestStateStoreConcurrentSavesAreAtomic(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := loadStateStore(path, "https://immich.example.com/api", "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				key := fmt.Sprintf("sha-%d-%d", id, i)
+				if err := st.Set(key, fmt.Sprintf("asset-%d-%d", id, i), true); err != nil {
+					t.Errorf("Set failed: %v", err)
+				}
+				if i%5 == 0 {
+					if err := st.Save(); err != nil {
+						t.Errorf("Save failed: %v", err)
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if err := st.Save(); err != nil {
+		t.Fatalf("final Save: %v", err)
+	}
+
+	reloaded, err := loadStateStore(path, "https://immich.example.com/api", "user-1")
+	if err != nil {
+		t.Fatalf("reload state file: %v", err)
+	}
+	if len(reloaded.entries) != 16*25 {
+		t.Fatalf("expected %d entries, got %d", 16*25, len(reloaded.entries))
 	}
 }
 
